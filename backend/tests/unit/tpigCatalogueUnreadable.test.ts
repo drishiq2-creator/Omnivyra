@@ -11,6 +11,7 @@
  *    A ledger failure is unreadableSource 'ledger'; any other throw inside decide is 'internal' (never 'catalogue').
  * Mode 'off' still reads NOTHING (the env checks run first).
  */
+export {}; // a MODULE, not a global script (CI TS2451: ORG collided with another test file)
 jest.mock('../../services/tpig/agreementCatalogue', () => {
   const actual = jest.requireActual('../../services/tpig/agreementCatalogue');
   return { ...actual, getAgreementCatalogue: jest.fn(() => actual.getAgreementCatalogue()) };

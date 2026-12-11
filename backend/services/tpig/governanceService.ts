@@ -14,7 +14,7 @@
  * 'transition_grace' (D-4 mechanism, inactive until the owner sets a duration).
  */
 import {
-  type AgreementCatalogue, type AgreementVersion, type ProviderCategory, type ProviderEntry, agreementKeyFor, getAgreementCatalogue,
+  type AgreementCatalogue, type AgreementVersion, type ProviderCategory, type ProviderEntry, agreementKeyFor, declared, getAgreementCatalogue, isUmbrellaKey,
   PROVIDER_CATEGORIES, resolveAgreement, resolveProvider, resolveProviderForEntryPoint, tpigProviderPlatform, TPIG_GENERAL_PLATFORM,
 } from './agreementCatalogue';
 import {
@@ -222,6 +222,9 @@ export async function decideIntegrationAgreement(req: DecideRequest, deps: Gover
     if (!c) return decision('unreadable', { providerKey: req.providerKey ?? null, unreadableSource: 'catalogue' });
     const p = resolveRequestProvider(c, req);
     if (!p) return decision('provider_unresolved', { providerKey: req.providerKey ?? null });
+    // G S3: an umbrella key ('social:all') is an agreement handle, never a platform - a bogus platform 'all'
+    // (socialProviderKey('all') = 'social:all') must not be covered by the umbrella. No wildcard.
+    if (isUmbrellaKey(c, p.key)) return decision('provider_unresolved', { providerKey: p.key });
     const a = resolveAgreement(c, p.agreementId);
     // P1b: a provider in an umbrella category (social, incl. community connectors) is decided under the umbrella key -
     // ONE acceptance ('tpig:social:all') answers every provider of the category; other categories use their own key.
@@ -344,7 +347,7 @@ export function tpigRequestCategory(req: Pick<DecideRequest, 'providerKey' | 'en
     const raw = req.providerKey.split(':')[0].trim();
     // P1b C2b (TH-01, agreed with SN-82): the prefix goes through the catalogue's declared alias (community -> social),
     // so an UNKNOWN community:foo is decided under 'social' (provider_unresolved, closed) when social is listed.
-    const prefix = cat.categoryAliases?.[raw] ?? raw;
+    const prefix = declared(cat.categoryAliases, raw) ?? raw; // G N1: own entries only (never Object.prototype)
     return (PROVIDER_CATEGORIES as readonly string[]).includes(prefix) ? prefix as ProviderCategory : null;
   } catch {
     return null;

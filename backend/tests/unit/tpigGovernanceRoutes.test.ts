@@ -60,9 +60,9 @@ import { loadAgreementCatalogue, parseAgreement } from '../../services/tpig/agre
 import { registerSignedDocumentUrlProvider } from '../../services/tpig/documentUrlProvider';
 import { __resetPostCommitHooksForTests, registerPostCommitHook } from '../../services/tpig/postCommitHooks';
 
-const hubspot = (version = 'v1', body = 'Synthetic LinkedIn test text.') => ({
+const hubspot = (version = 'v1', body = 'Synthetic HubSpot test text.') => ({
   agreementId: 'provider-crm-hubspot', kind: 'provider', providerKey: 'crm:hubspot', version, status: 'approved',
-  publishedAt: '2027-03-01T00:00:00.000Z', material: true, title: 'LinkedIn test agreement',
+  publishedAt: '2027-03-01T00:00:00.000Z', material: true, title: 'HubSpot test agreement',
   sections: [{ heading: 'Synthetic', body }], scopes: ['openid'],
 });
 const general = { agreementId: 'tpig-general', kind: 'general', providerKey: null, version: 'g1', status: 'approved',
@@ -332,7 +332,7 @@ describe('history', () => {
     expect(raw).not.toContain('Ada Admin');
     expect(raw).not.toContain('Synthetic Co Ltd');
     expect(raw).not.toContain(ADMIN_A);
-    expect(raw).not.toContain('Synthetic LinkedIn test text.');
+    expect(raw).not.toContain('Synthetic HubSpot test text.');
   });
 
   it('tenant isolation: company B sees none of A\'s history and cannot read A\'s history', async () => {
@@ -367,7 +367,7 @@ describe('document', () => {
     const r = await call(documentHandler, 'GET', { companyId: ORG_A, documentId: docId });
     expect(r.statusCode).toBe(200);
     const d = r.body!.document as Record<string, unknown>;
-    expect(d.acceptedText).toContain('Synthetic LinkedIn test text.');
+    expect(d.acceptedText).toContain('Synthetic HubSpot test text.');
     expect(d.fingerprintVerified).toBe(true);
     expect(r.body!.pdf).toBeNull();
     expect(mockSigner).not.toHaveBeenCalled();
@@ -407,7 +407,7 @@ describe('document', () => {
     mockUser = MEMBER_A;
     const r = await call(documentHandler, 'GET', { companyId: ORG_A, documentId: docA });
     expect(r.statusCode).toBe(403);
-    expect(JSON.stringify(r.body)).not.toContain('Synthetic LinkedIn test text.');
+    expect(JSON.stringify(r.body)).not.toContain('Synthetic HubSpot test text.');
   });
 });
 
@@ -438,7 +438,7 @@ describe('agreements (catalogue view)', () => {
     const providers = r.body!.providers as Array<Record<string, any>>;
     const ok = providers.find((p) => p.key === 'crm:hubspot')!.agreement;
     expect(ok.status).toBe('approved');
-    expect(ok.text).toContain('Synthetic LinkedIn test text.');
+    expect(ok.text).toContain('Synthetic HubSpot test text.');
     const draft = providers.find((p) => p.key === 'cms:wordpress')!.agreement;
     expect(draft.status).toBe('draft');
     expect(draft.text).toBeNull();

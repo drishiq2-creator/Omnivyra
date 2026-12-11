@@ -27,10 +27,17 @@ const walk = (dir: string): string[] => fs.readdirSync(dir, { withFileTypes: tru
   return e.isDirectory() ? walk(p) : /\.tsx?$/.test(e.name) ? [p] : [];
 });
 
-/** The string literals of `const NAME ... = [ ... ];` in `source`, or null when NAME is not defined there. */
-function literalArray(source: string, name: string): string[] | null {
+/**
+ * The string literals of `const NAME ... = [ ... ];` in `source`, or null when NAME is not defined there. G N3: the
+ * list must be ONLY single-quoted literals, commas, whitespace and comments - a spread, a double-quoted string or a
+ * constant THROWS (it would otherwise drop a scope silently).
+ */
+export function literalArray(source: string, name: string): string[] | null {
   const m = source.match(new RegExp(`const ${name}\\b[^=]*=\\s*\\[([\\s\\S]*?)\\]`));
-  return m ? [...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1]) : null;
+  if (!m) return null;
+  const leftover = m[1].replace(/'[^'\\\n]*'/g, '').replace(/\/\/[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '').replace(/[\s,]/g, '');
+  if (leftover) throw new Error(`scope coverage: ${name} is not a plain list of single-quoted literals (found '${leftover.slice(0, 40)}')`);
+  return [...m[1].matchAll(/'([^']+)'/g)].map((x) => x[1]);
 }
 
 /** Resolve NAME in `file`: a local literal array, else follow `import { NAME } from '...'` one module down. */
@@ -111,5 +118,12 @@ describe('PL-250: the social umbrella covers every scope a social connection can
     expect(() => resolveScopes(path.join(ROOT, 'pages/api/x.ts'), "assert({ providerKey: 'social:x', requestedScopes: MISSING })", 'MISSING')).toThrow(/cannot resolve MISSING/);
     expect(() => requestedScopeNames("assert({ providerKey: 'social:x', requestedScopes })")).toThrow(/shorthand/);
     expect(requestedScopeNames("assert({ providerKey: 'crm:hubspot', requestedScopes: CRM })")).toEqual([]);
+  });
+  it('G N3 failing controls: a spread, a double-quoted string or a constant inside the list THROWS (never a silent drop)', () => {
+    expect(() => literalArray("const A: readonly string[] = ['a', ...OTHER];", 'A')).toThrow(/plain list/);
+    expect(() => literalArray('const A = [\'a\', "b"];', 'A')).toThrow(/plain list/);
+    expect(() => literalArray("const A = ['a', SOME_SCOPE];", 'A')).toThrow(/plain list/);
+    expect(literalArray("const A: readonly string[] = [\n  'a', // why\n  'b', /* c */\n];", 'A')).toEqual(['a', 'b']);
+    expect(literalArray('const B = 1;', 'A')).toBeNull();
   });
 });

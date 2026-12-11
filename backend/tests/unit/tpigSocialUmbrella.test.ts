@@ -258,3 +258,104 @@ describe('the loader: the umbrella is data-declared and narrow', () => {
     expect(() => load([synthetic(), crm()], raw)).toThrow(/community:x/);
   });
 });
+
+// ── G conditions on P1b (88880c5dd), 2026-12-11 ──────────────────────────────────────────────────────────────────
+describe('G S3: the umbrella key is an agreement handle, never a platform (no wildcard)', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { socialProviderKey } = require('../../services/tpig/integrationGate');
+  it('a bogus platform "all" (socialProviderKey("all") = social:all) is provider_unresolved even with the umbrella accepted', async () => {
+    expect(socialProviderKey('all')).toBe('social:all');
+    const read = ledgerWith('tpig:social:all', rowFor(CAT, 'social-platforms'));
+    const d = await decideIntegrationAgreement({ organizationId: ORG, providerKey: socialProviderKey('all') }, { catalogue: CAT, read: read as never, now: () => NOW });
+    expect([d.state, d.allowed]).toEqual(['provider_unresolved', false]);
+    expect(read).not.toHaveBeenCalled();
+    await expect(assertIntegrationAgreement({ organizationId: ORG, providerKey: 'social:all' }, { catalogue: CAT, read: read as never, env: { TPIG_ENFORCEMENT_MODE: 'enforce', TPIG_ENFORCED_CATEGORIES: 'social' } }))
+      .rejects.toMatchObject({ decision: expect.objectContaining({ state: 'provider_unresolved' }) });
+  });
+  it('CONTROL: a real platform with the same acceptance is current', async () => {
+    const read = ledgerWith('tpig:social:all', rowFor(CAT, 'social-platforms'));
+    expect((await decideIntegrationAgreement({ organizationId: ORG, providerKey: socialProviderKey('instagram') }, { catalogue: CAT, read: read as never, now: () => NOW })).state).toBe('current');
+  });
+  it('acceptance through the umbrella key itself still records the umbrella (accept may use it)', async () => {
+    const a = CAT.agreements.get('social-platforms')!;
+    const record = jest.fn(async () => ({ replayed: false, consentRecordId: '66666666-6666-4666-8666-666666666666', documentId: '77777777-7777-4777-8777-777777777777' }));
+    await acceptIntegrationAgreement({
+      organizationId: ORG, userId: ADMIN, kind: 'provider', providerKey: 'social:all', shownVersion: a.version, shownTextSha256: a.textSha256,
+      legalCompanyName: 'Acme', authorityConfirmed: true, acceptedByName: 'Ada', timezone: 'UTC', idempotencyKey: 'key-umbrella-direct',
+    }, { catalogue: CAT, isAdmin: async () => true, readRows: async () => [], record: record as never, now: () => NOW });
+    expect((record.mock.calls[0] as unknown as [Record<string, unknown>])[0]).toMatchObject({ provider_key: 'social:all', platform: 'tpig:social:all' });
+  });
+  it('the history view shows the umbrella row with the umbrella state (decided through a covered provider), not provider_unresolved', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { buildAgreementsView } = require('../../services/tpig/agreementHistoryService');
+    const row = { ...rowFor(CAT, 'social-platforms'), platform: 'tpig:social:all', capability: 'tpig_provider_agreement', revoked_by: null };
+    const view = await buildAgreementsView(ORG, { catalogue: CAT, listRows: async () => [row], now: () => NOW });
+    const umbrella = view.providers.find((p: { key: string }) => p.key === 'social:all');
+    expect(umbrella.decision).toMatchObject({ allowed: true, state: 'current' });
+    expect(view.providers.find((p: { key: string }) => p.key === 'social:threads').decision.state).toBe('current');
+  });
+});
+
+describe('G S1: "community" is not a category - the token is ignored WITH the warning, never silently enforcing nothing', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const gov = require('../../services/tpig/governanceService');
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { PROVIDER_CATEGORIES } = require('../../services/tpig/agreementCatalogue');
+  it('PROVIDER_CATEGORIES has no community', () => {
+    expect(PROVIDER_CATEGORIES).not.toContain('community');
+  });
+  it('TPIG_ENFORCED_CATEGORIES=community: ignoredTokens [community], enforced [], warn-once fires; community:meta is OFF', () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const env = { TPIG_ENFORCEMENT_MODE: 'enforce', TPIG_ENFORCED_CATEGORIES: ' community ' };
+    expect(gov.tpigEnforcementStatus(env)).toMatchObject({ enforcedCategories: [], ignoredTokens: ['community'] });
+    expect(warn).toHaveBeenCalledWith('[tpig] TPIG_ENFORCED_CATEGORIES has unknown tokens (ignored)', expect.stringContaining('community'));
+    expect(gov.tpigModeForRequest({ providerKey: 'community:meta' }, getAgreementCatalogue(), env)).toBe('off');
+    warn.mockRestore();
+  });
+  it('CONTROL: social,community enforces social only (community:meta IS enforced, through social) and warns about community', () => {
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
+    const env = { TPIG_ENFORCEMENT_MODE: 'enforce', TPIG_ENFORCED_CATEGORIES: 'social, community' };
+    expect(gov.tpigEnforcementStatus(env)).toMatchObject({ enforcedCategories: ['social'], ignoredTokens: ['community'] });
+    expect(gov.tpigModeForRequest({ providerKey: 'community:meta' }, getAgreementCatalogue(), env)).toBe('enforce');
+    expect(warn).toHaveBeenCalled();
+    warn.mockRestore();
+  });
+});
+
+describe('G N1 / N4: the alias and the umbrella are exactly what the catalogue declares', () => {
+  it('the repository categoryAliases is EXACTLY { community: social } and categoryAgreements EXACTLY { social: social:all }', () => {
+    const repo = getAgreementCatalogue();
+    expect({ ...repo.categoryAliases }).toEqual({ community: 'social' });
+    expect({ ...repo.categoryAgreements }).toEqual({ social: 'social:all' });
+  });
+  it('an alias whose PREFIX is itself a category is refused ({ social: crm }, { crm: social })', () => {
+    expect(() => load([synthetic(), crm()], { ...RAW, categoryAliases: { community: 'social', social: 'crm' } })).toThrow(/categoryAliases/);
+    expect(() => load([synthetic(), crm()], { ...RAW, categoryAliases: { community: 'social', crm: 'social' } })).toThrow(/categoryAliases/);
+  });
+  it('prototype keys never resolve: constructor:x / __proto__:x / toString:x are null categories; the loader map has no prototype', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const gov = require('../../services/tpig/governanceService');
+    for (const k of ['constructor:x', '__proto__:x', 'toString:x', 'hasOwnProperty:x']) expect([k, gov.tpigRequestCategory({ providerKey: k }, CAT)]).toEqual([k, null]);
+    expect(Object.getPrototypeOf(CAT.categoryAliases)).toBeNull();
+    expect(agreementKeyFor(CAT, { key: 'x:y', category: 'constructor' as never })).toBe('x:y');
+  });
+  it('G N4: a NON-social provider pointing at the social umbrella agreement is refused', () => {
+    const raw = withProvidersN4((ps) => ps.map((p) => (p.key === 'crm:hubspot' ? { ...p, agreementId: 'social-platforms' } : p)));
+    expect(() => load([synthetic()], raw)).toThrow(/crm:hubspot.*cannot use the social umbrella/);
+  });
+});
+
+describe('G N5: withdrawing the umbrella withdraws every social and community provider', () => {
+  it('a revoked social:all row -> social:threads and community:meta are withdrawn (not allowed)', async () => {
+    const withdrawn = { ...rowFor(CAT, 'social-platforms'), revoked_at: '2027-03-10T00:00:00.000Z' };
+    const read = ledgerWith('tpig:social:all', withdrawn);
+    for (const k of ['social:threads', 'community:meta', 'social:x']) {
+      const d = await decideIntegrationAgreement({ organizationId: ORG, providerKey: k }, { catalogue: CAT, read: read as never, now: () => NOW });
+      expect([k, d.state, d.allowed]).toEqual([k, 'withdrawn', false]);
+    }
+  });
+});
+
+function withProvidersN4(mut: (ps: Array<Record<string, unknown>>) => Array<Record<string, unknown>>) {
+  return { ...RAW, providers: mut(RAW.providers.map((p) => ({ ...p }))) };
+}

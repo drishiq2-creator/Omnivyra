@@ -190,7 +190,8 @@ describe('central decision (service)', () => {
     for (const p of loadAgreementCatalogue().providers) {
       const r = await decideIntegrationAgreement({ organizationId: ORG, providerKey: p.key }, { read: async () => [row()] });
       expect(r.allowed).toBe(false);
-      expect(['draft_agreement', 'agreement_unavailable']).toContain(r.state);
+      // G S3 (P1b): the umbrella key 'social:all' is an agreement handle, never a platform -> provider_unresolved.
+      expect(p.key === 'social:all' ? ['provider_unresolved'] : ['draft_agreement', 'agreement_unavailable']).toContain(r.state);
     }
   });
   it('an acceptance answers only ITS provider: HubSpot accepted does not open WordPress', async () => {

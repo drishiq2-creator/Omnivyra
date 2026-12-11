@@ -249,6 +249,38 @@ describe.each(CASES)('$name', (c) => {
   });
 });
 
+// G S2 on P1b: the multi-provider branches above must never run zero cases silently. Today every two-provider route
+// pairs providers under the SAME umbrella (social + community / Instagram + Threads), so the "every provider
+// required" branch is exercised by a SYNTHETIC cross-key request through the same adapter the routes use.
+describe('multi-provider coverage (G S2): branch counts are pinned; the cross-key rule is exercised', () => {
+  const keyOf = (k: string) => agreementKeyFor(CAT, resolveProvider(CAT, k)!);
+  const multi = CASES.filter((c) => c.providers.length > 1);
+  it('13 two-provider routes share the social umbrella; 0 pair different agreement keys (update this pin when a route changes)', () => {
+    expect(multi.filter((c) => keyOf(c.providers[0]) === keyOf(c.providers[1])).length).toBe(13);
+    expect(multi.filter((c) => keyOf(c.providers[0]) !== keyOf(c.providers[1])).length).toBe(0);
+  });
+  it('SYNTHETIC [social:x, crm:hubspot]: social accepted, crm not -> refused naming crm:hubspot (every key is required)', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { assertIntegrationAgreements } = require('../../services/tpig/integrationGate');
+    setTpigMode('enforce');
+    ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, ['social:x']));
+    const e = await assertIntegrationAgreements([
+      { organizationId: ORG, providerKey: 'social:x' }, { organizationId: ORG, providerKey: 'crm:hubspot' },
+    ]).catch((x: unknown) => x);
+    expect(e).toBeInstanceOf(gov.TpigAgreementRequired);
+    expect((e as { decision: { providerKey: string; state: string } }).decision).toMatchObject({ providerKey: 'crm:hubspot', state: 'required' });
+  });
+  it('CONTROL: both accepted -> passes', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { assertIntegrationAgreements } = require('../../services/tpig/integrationGate');
+    setTpigMode('enforce');
+    ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, ['social:x', 'crm:hubspot']));
+    await expect(assertIntegrationAgreements([
+      { organizationId: ORG, providerKey: 'social:x' }, { organizationId: ORG, providerKey: 'crm:hubspot' },
+    ])).resolves.toBeUndefined();
+  });
+});
+
 describe('scopes: the start route passes the scopes it requests', () => {
   it('an acceptance that does not cover a requested scope is refused with missingScopes', async () => {
     setTpigMode('enforce');
