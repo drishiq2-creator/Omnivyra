@@ -856,6 +856,65 @@ export async function refreshInstagramToken(
   return refreshFacebookToken(socialAccountId, currentToken);
 }
 
+/** TH-01 (CT 2026-12-12): the Threads token-refresh endpoint (developers.facebook.com/docs/threads/get-started/long-lived-tokens). */
+export const THREADS_REFRESH_URL = 'https://graph.threads.net/refresh_access_token';
+
+/**
+ * Refresh a Threads long-lived token (TH-01 defect 1).
+ *
+ * Threads tokens are NOT Facebook tokens: an fb_exchange_token call with the Facebook app's credentials can never
+ * renew one, so the token died at 60 days. Threads refreshes the long-lived ACCESS token itself
+ * (grant_type=th_refresh_token; the token must be at least 24 h old and unexpired). No app id or secret is part of
+ * the request, so no app OAuth config is read here (there is no config-unreadable path to raise).
+ *
+ * Token placement: the DOCUMENTED form (access_token as a query parameter; Meta documents no header form for this call,
+ * and a rejected header would fail every refresh). The URL is never logged; a provider error is reduced to
+ * describeProviderError with the token as a known secret, so it never reaches a log or the stored error.
+ * Outcomes, on the social-fix contract:
+ *   - timeout: noteRefreshFailure marks it, null is returned, the dispatcher records the timeout (never counts toward
+ *     the reauth ceiling);
+ *   - a provider answer that is not a usable token: THROWS with the scrubbed provider text, so the shared recorder
+ *     classifies terminal vs transient (never a silent null);
+ *   - the provider issued a token but storing it failed: the outcome is unknown -> RefreshStateUnknownError (callers
+ *     defer, never park).
+ */
+export async function refreshThreadsToken(
+  socialAccountId: string,
+  currentToken: TokenObject
+): Promise<TokenObject | null> {
+  if (!currentToken.access_token) {
+    throw new Error('Threads token refresh: no access token to refresh');
+  }
+  let data: { access_token?: unknown; expires_in?: unknown } | null;
+  try {
+    const response = await axios.get(THREADS_REFRESH_URL, {
+      timeout: OAUTH_REFRESH_TIMEOUT_MS,
+      params: { grant_type: 'th_refresh_token', access_token: currentToken.access_token },
+    });
+    data = response?.data ?? null;
+  } catch (error: unknown) {
+    noteRefreshFailure(socialAccountId, error); // D2: a timeout never counts toward the reauth ceiling
+    if (isRefreshTimeoutError(error)) return null;
+    throw new Error(`Threads token refresh failed: ${JSON.stringify(describeProviderError(error, { secrets: [currentToken.access_token] }))}`);
+  }
+  const accessToken = typeof data?.access_token === 'string' ? data.access_token : '';
+  const expiresIn = Number(data?.expires_in);
+  if (!accessToken || !Number.isFinite(expiresIn) || expiresIn <= 0) {
+    throw new Error('Threads token refresh failed: the response carried no usable token or expiry');
+  }
+  const newToken: TokenObject = {
+    access_token: accessToken,
+    expires_at: new Date(Date.now() + expiresIn * 1000).toISOString(),
+    token_type: 'Bearer',
+  };
+  try {
+    await setToken(socialAccountId, newToken);
+  } catch {
+    throw new RefreshStateUnknownError('threads');
+  }
+  return newToken;
+}
+
 /**
  * Refresh token for YouTube (Google OAuth)
  * 

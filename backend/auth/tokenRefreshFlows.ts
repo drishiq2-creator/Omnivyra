@@ -28,7 +28,7 @@ import { buildXRefreshLockKey } from './refreshAccountResolver';
 // SEC91-B6: never log raw AxiosErrors / provider bodies (they carry client secrets / tokens).
 import { describeProviderError } from './safeErrorLog';
 
-import { refreshLinkedInToken, refreshTwitterTokenIfNeeded, refreshTwitterToken, refreshFacebookToken, refreshInstagramToken, refreshYouTubeToken } from './tokenRefreshCore';
+import { refreshLinkedInToken, refreshTwitterTokenIfNeeded, refreshTwitterToken, refreshFacebookToken, refreshInstagramToken, refreshYouTubeToken, refreshThreadsToken, RefreshStateUnknownError } from './tokenRefreshCore';
 import { recordRefreshOutcome, redactCredentials, type RefreshOutcomeStatus } from './tokenRefreshCore';
 
 export async function refreshSpotifyToken(
@@ -352,7 +352,7 @@ const PLATFORM_REFRESHERS: Record<string, (id: string, t: TokenObject) => Promis
   linkedin: refreshLinkedInToken,
   facebook: refreshFacebookToken,
   instagram: refreshInstagramToken,
-  threads: refreshInstagramToken,
+  threads: refreshThreadsToken, // TH-01: Threads tokens refresh via th_refresh_token, never fb_exchange_token
   youtube: refreshYouTubeToken,
   tiktok: refreshTikTokToken,
   spotify: refreshSpotifyToken,
@@ -401,7 +401,7 @@ export async function refreshPlatformToken(
   // No refresh token is NOT a failure: there is nothing to rotate, and the
   // account may be perfectly healthy (LinkedIn and Facebook long-lived tokens
   // carry none). Recorded as a skip so it can never park the account.
-  if (!currentToken.refresh_token) {
+  if (!currentToken.refresh_token && platformLower !== 'threads') { // TH-01: Threads has none; its access token IS refreshed
     await safeRecord(socialAccountId, 'skipped', null);
     return null;
   }
@@ -429,8 +429,8 @@ export async function refreshPlatformToken(
     // G pass (a) round 2 B-1: the app's OWN OAuth config could not be read. That says nothing about this account's
     // token: nothing is recorded (no 'failed', no retry count), and the throw reaches the caller, which must not
     // park (the sweep counts an error; publish fails 'temporarily unavailable'). Returning null here read as
-    // "provider rejected" and parked every account near expiry on one read blip.
-    if (err instanceof PlatformOAuthConfigUnreadableError) throw err;
+    // "provider rejected" and parked every account near expiry on one read blip. TH-01: RefreshStateUnknownError too (defer).
+    if (err instanceof PlatformOAuthConfigUnreadableError || err instanceof RefreshStateUnknownError) throw err;
     // Reported as 'failed' WITH the provider text: the recorder's existing state
     // machine is what classifies terminal from transient (invalid_grant ->
     // PROVIDER_REAUTH_REQUIRED, invalid_client -> fatal, everything else ->
@@ -609,7 +609,7 @@ export async function refreshExpiringSocialAccountsForCompany(
             summary.skipped++;
           }
         } else {
-          if (!token.refresh_token) {
+          if (!token.refresh_token && acc.platform !== 'threads') { // TH-01: a Threads token has none; it is refreshed itself
             // Nothing to attempt — this platform's credential is not refreshable
             // (LinkedIn/Facebook issue long-lived tokens and no refresh token).
             // Not an error, and NOT grounds to park: the access token may still
