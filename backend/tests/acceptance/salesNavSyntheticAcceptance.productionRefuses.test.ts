@@ -86,7 +86,7 @@ describe('production configuration refuses the synthetic authorisation', () => {
     ev.check('8 Production refuses', 'CONTROL: the dispatch flag opens only on exactly "true"', true, salesNavWorkerDispatchEnabled({ SALESNAV_WORKER_DISPATCH_ENABLED: 'true' }));
     ev.check('8 Production refuses', 'unwired dispatch governance port', { decision: 'unreadable', reason: 'governance_not_wired' }, await GOVERNANCE_NOT_WIRED(ctx, 'rpa'));
     ev.check('8 Production refuses', 'unwired reader-session port (no browser)', { ok: false, code: 'not_wired' }, await READER_SESSION_NOT_WIRED.open({ organizationId: ORG, memberId: MEMBER, urlKind: 'lead_list', userId: USER }));
-    const r = buildSalesNavReadiness({ extensionGate: { allowed: false, reason: 'legal_not_cleared' }, noticeWordingStatus: 'placeholder', noticeAccepted: false });
+    const r = buildSalesNavReadiness({ extensionGate: { allowed: false, reason: 'legal_not_cleared' } });   // P2c3 (G C-1): the retired notice fields are not inputs any more
     ev.check('8 Production refuses', 'readiness (production env): provider authorisation', { extension: false, playwright: false }, r.providerAuthorisation);
     ev.check('8 Production refuses', 'readiness (production env): Chrome engine', 'unavailable', r.engines.chrome.status);
     ev.check('8 Production refuses', 'readiness (production env): Playwright engine reasons include legal_not_cleared', true,

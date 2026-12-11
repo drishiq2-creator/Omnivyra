@@ -186,6 +186,22 @@ describe("today's posture (legal/provider stop): honest, actionable, nothing mis
 // SN switch-on P2 commit 2 (CT D1 2026-12-11) - NAMED CONTRACT CHANGE: the LinkedIn-restriction acknowledgement is
 // RETIRED (POST /ack -> 410); the SN agreement is the one acceptance. It was the MUTATION row "LinkedIn notice not
 // acknowledged -> agreement_accepted fails"; it is now the opposite: the agreement step does not read the notice at all.
+// G N-c (P2c3): an acceptance in transition_grace is NOT complete - a newer version awaits acceptance (the classifier's
+// 'changed'; the gate never opens on grace, G S2). Control: current completes.
+describe('G N-c: transition_grace is never "complete"', () => {
+  it('grace -> agreement_accepted action_needed (accept the newer version), submission closed', () => {
+    const steps = buildOnboardingSteps({ ...green(), governance: governanceOf('transition_grace', { decision: decisionOf('transition_grace', { graceEndsAt: '2027-04-01T00:00:00.000Z' }) }) });
+    const s = byId(steps).agreement_accepted;
+    expect(s.status).toBe('action_needed');
+    expect(s.whyUnavailable).toMatch(/newer version/i);
+    expect(s.whyUnavailable).toMatch(/2027-04-01/);
+    expect(submissionEnabled(steps)).toBe(false);
+  });
+  it('CONTROL: current -> complete', () => {
+    expect(byId(buildOnboardingSteps(green())).agreement_accepted.status).toBe('complete');
+  });
+});
+
 describe('the retired LinkedIn notice acknowledgement no longer gates the agreement step', () => {
   it.each([
     ['not acknowledged', { acked: false }],

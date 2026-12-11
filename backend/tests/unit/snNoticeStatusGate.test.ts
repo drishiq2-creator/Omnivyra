@@ -81,7 +81,7 @@ describe('the refusal reads as Omnivyra\'s to fix everywhere it is shown', () =>
   // eslint-disable-next-line @typescript-eslint/no-var-requires
   const { BLOCKER_TEXT } = require('../../../components/prospects/salesnav/request/requestReadinessText');
   it('readiness: the extension engine names notice_not_final (not "couldn\'t check", not "accept the notice")', () => {
-    const r = buildSalesNavReadiness({ extensionGate: { allowed: false, reason: 'notice_not_final' }, noticeWordingStatus: 'placeholder', noticeAccepted: true },
+    const r = buildSalesNavReadiness({ extensionGate: { allowed: false, reason: 'notice_not_final' } },   // P2c3 (G C-1): the retired notice fields dropped
       { env: LEGAL_TEST_ENV, providerAgreement: () => 'approved', rpaLoginDisabled: true });
     expect(r.engines.chrome.reasons).toContain('notice_not_final');
     expect(r.engines.chrome.reasons).not.toContain('gate_not_checked');

@@ -249,6 +249,10 @@ describePg('SN synthetic acceptance - CHROME EXTENSION engine (synthetic data, n
     ev.check('1 Onboarding', 'start: extension step', 'action_needed', statusOf(s, 'extension'));
     ev.check('1 Onboarding', 'start: agreement accepted step is not complete', true, statusOf(s, 'agreement_accepted') !== 'complete');
     ev.check('1 Onboarding', 'start: saved-list submission enabled', false, s.submissionEnabled);
+    // G C-2 (P2c3): the harness gate is CLOSED before any acceptance - the approved TEST-ONLY agreement is in the catalogue,
+    // the legal switch and flags are open, nobody has accepted: step 4 decides 'required' (mutant M6 must die HERE)
+    ev.check('3 Eligibility', 'server gate BEFORE acceptance',
+      { allowed: false, reason: 'tpig_agreement:required' }, await w.gate({ organizationId: ids.ORG, initiatedBy: ids.USER } as any, 'extension'));
   });
 
   it('2. agreement: placeholder refused; TEST-ONLY version accepted through the real TPIG route; the ledger row', async () => {

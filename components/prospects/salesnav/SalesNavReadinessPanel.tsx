@@ -406,10 +406,12 @@ export default function SalesNavReadinessPanel({
         ) : (
           <Row id="agreement" title="Customer agreement" tone={agreement.providerAgreement !== 'approved' ? 'unavailable'
             : acceptance === 'accepted' ? 'ready' : acceptance === 'not_accepted' ? 'action' : acceptance === 'unreadable' ? 'unknown' : 'unavailable'}>
+            {/* G N-a: 'unavailable' is Omnivyra's (a decided refusal); 'not_evaluated' = an earlier step closed first */}
             <p>{acceptance === 'accepted' ? 'Your company has accepted the Sales Navigator agreement.'
               : acceptance === 'not_accepted' ? 'Your company has not accepted the Sales Navigator agreement at its current version. A Company Admin accepts it in Customer agreement.'
                 : acceptance === 'unreadable' ? "We couldn't check whether your company accepted the Sales Navigator agreement. Please try again."
-                  : 'Checked once the earlier steps are in place.'}</p>
+                  : acceptance === 'unavailable' ? 'The Sales Navigator agreement is not available for your company yet. Omnivyra resolves this; no action is needed from you.'
+                    : 'Checked once the earlier steps are in place.'}</p>
             {agreement.providerAgreement !== 'approved' && (
               <p>{READINESS_REASON_TEXT[agreement.providerAgreement === 'draft' ? 'provider_agreement_draft' : 'provider_agreement_unavailable']}</p>
             )}

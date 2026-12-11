@@ -37,8 +37,7 @@ const { default: SalesNavExtract, gateMessage, runMessage } = require('../../../
 
 const COMPANY = '11111111-2222-4333-8444-555555555555';
 const json = (status: number, body: unknown) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
-const ACK = { version: 'placeholder-v0', textSha256: 'a'.repeat(64), text: 'PLACEHOLDER - pending legal review. LinkedIn may restrict…', status: 'placeholder' };
-const setup = (over: Record<string, unknown> = {}) => ({ transport: 'extension', ack: ACK, acked: true, gate: { allowed: true, reason: 'cleared' }, bound: true, eligibility: OPEN_ELIGIBILITY, ...over });
+const setup = (over: Record<string, unknown> = {}) => ({ transport: 'extension', gate: { allowed: true, reason: 'cleared' }, bound: true, eligibility: OPEN_ELIGIBILITY, ...over });
 const RUN = { runId: 'run-1', transport: 'extension', urlKind: 'lead_list', status: 'running', code: null, pagesRead: 1, leadsRead: 25,
   listTotal: 60, added: 20, updated: 1, heldForReview: 2, skippedAlreadyHave: 2, dropped: 0, notReadOverCap: 0, retryAfterAt: null,
   startedAt: '2026-11-21T10:00:00Z', closedAt: null };
@@ -49,7 +48,7 @@ describe('SalesNavExtract', () => {
   // SN switch-on P2 commit 2 (CT D1 2026-12-11) - NAMED CONTRACT CHANGE: the LinkedIn notice block is retired; the SN
   // agreement (gate step 4) is named in the gate-closed section with a link to #sn-customer-agreement. Nothing posted.
   it('agreement not accepted: named in the gate section with a link to #sn-customer-agreement; no notice, checkbox or Accept; nothing posted', async () => {
-    mockApiFetch.mockResolvedValueOnce(json(200, setup({ acked: false, gate: { allowed: false, reason: 'tpig_agreement:required' } })));
+    mockApiFetch.mockResolvedValueOnce(json(200, setup({ gate: { allowed: false, reason: 'tpig_agreement:required' } })));
     render(<SalesNavExtract companyId={COMPANY} />);
     const closed = await screen.findByTestId('gate-closed');
     expect(closed).toHaveTextContent('has not accepted the Sales Navigator agreement');

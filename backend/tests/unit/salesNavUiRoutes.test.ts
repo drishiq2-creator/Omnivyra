@@ -9,12 +9,11 @@ import {
   type SalesNavUiDeps,
 } from '../../apiHandlers/salesNav/uiRoutes';
 import { SALESNAV_RESTRICTION_ACK } from '../../services/salesNav/restrictionAck';
-// P2 commit 2: the REAL recorder is spied on - the retired /ack must never reach it
-const mockRecordAck = jest.fn();
-jest.mock('../../services/salesNav/restrictionAck', () => ({
-  ...jest.requireActual('../../services/salesNav/restrictionAck'),
-  recordSalesNavAck: (...a: unknown[]) => mockRecordAck(...a),
-}));
+// P2c3 (G N-d/N-g): "nothing recorded" is asserted at the consent TABLE (helpers/consentTableProbe), not by a spy on a
+// function the retired route no longer imports. Other tables delegate to the real ownedDbTable unchanged.
+jest.mock('../../db/writeOwner', () =>
+  require('../helpers/consentTableProbe').probeWriteOwner(jest.requireActual('../../db/writeOwner')));
+import { consentTableWrites, resetConsentTableProbe } from '../helpers/consentTableProbe';
 import { bindSalesNavMember } from '../../services/salesNav/store';
 import { fakeDb } from '../helpers/salesNavFakeDb';
 import { leaseRpc } from '../helpers/salesNavLeaseFake';
@@ -118,7 +117,7 @@ describe('GET /setup', () => {
 // stale text 409, failed write 503, bad body 400. Now every authenticated member's request is 410 and nothing is written.
 describe('POST /ack (retired)', () => {
   const shown = { transport: 'extension', shownVersion: SALESNAV_RESTRICTION_ACK.version, shownTextSha256: SALESNAV_RESTRICTION_ACK.textSha256 };
-  beforeEach(() => mockRecordAck.mockReset());
+  beforeEach(() => resetConsentTableProbe());
   it.each([
     ['the shown text', shown],
     ['a stale text', { ...shown, shownVersion: 'old' }],
@@ -129,7 +128,7 @@ describe('POST /ack (retired)', () => {
     await ackHandler(req, res, deps(fakeDb()));
     expect(res._status).toBe(410);
     expect(res._json).toEqual({ error: 'ACK_REPLACED_BY_AGREEMENT' });
-    expect(mockRecordAck).not.toHaveBeenCalled();
+    expect(consentTableWrites()).toEqual([]);
   });
 });
 

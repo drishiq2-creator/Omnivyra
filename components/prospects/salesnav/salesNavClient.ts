@@ -76,7 +76,7 @@ export interface SalesNavReadiness {
   providerAuthorisation: { extension: boolean; playwright: boolean };
   customerAgreement: {
     /** P2: the SN agreement acceptance as the gate decided it ('not_evaluated' = the gate closed before that step). */
-    acceptance: 'accepted' | 'not_accepted' | 'unreadable' | 'not_evaluated';
+    acceptance: 'accepted' | 'not_accepted' | 'unreadable' | 'unavailable' | 'not_evaluated';
     providerAgreement: 'approved' | 'draft' | 'unavailable';
   };
   engines: { chrome: SalesNavEngineReadiness; playwright: SalesNavEngineReadiness };

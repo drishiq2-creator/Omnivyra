@@ -8,17 +8,16 @@
  *     calls /api/salesnav/ack.
  * Every refusal asserts its scenario EXISTS first (the caller would have been allowed to record before).
  */
-// the REAL recorder is spied on at its module: the retired route must never reach it (no injectable seam remains)
-const recordSpy = jest.fn();
-jest.mock('../../services/salesNav/restrictionAck', () => ({
-  ...jest.requireActual('../../services/salesNav/restrictionAck'),
-  recordSalesNavAck: (...a: unknown[]) => recordSpy(...a),
-}));
+// P2c3 (G N-d/N-g): "nothing recorded" is asserted at the consent TABLE (helpers/consentTableProbe), not by a spy on a
+// function the retired route no longer imports. Other tables delegate to the real ownedDbTable unchanged.
+jest.mock('../../db/writeOwner', () =>
+  require('../helpers/consentTableProbe').probeWriteOwner(jest.requireActual('../../db/writeOwner')));
+import { consentTableWrites, resetConsentTableProbe } from '../helpers/consentTableProbe';
 import { execFileSync } from 'child_process';
 import * as fs from 'fs';
 import * as path from 'path';
 import { ackHandler, type SalesNavUiDeps } from '../../apiHandlers/salesNav/uiRoutes';
-import { SALESNAV_RESTRICTION_ACK } from '../../services/salesNav/restrictionAck';
+import { recordSalesNavAck, SALESNAV_RESTRICTION_ACK } from '../../services/salesNav/restrictionAck';
 import * as client from '../../../components/prospects/salesnav/salesNavClient';
 
 const ORG = '00000000-0000-4000-8000-0000000000a1';
@@ -32,14 +31,24 @@ function call(method = 'POST', body: unknown = { transport: 'extension', shownVe
   res.setHeader = (k: string, v: string) => { res._headers[k] = v; };
   return { req: { method, query: { companyId: ORG }, body, headers: {} } as any, res };
 }
-beforeEach(() => recordSpy.mockReset());
+beforeEach(() => resetConsentTableProbe());
 function deps(over: Partial<SalesNavUiDeps> = {}) {
-  const recordAck = recordSpy;   // the module-level spy on the REAL recordSalesNavAck
   const requireTenant = jest.fn(async () => ({ userId: ADMIN_ID } as never));
   const userCompanyRole = jest.fn(async () => ({ role: 'COMPANY_ADMIN' as never, userId: ADMIN_ID }));
   const d: SalesNavUiDeps = { requireTenant: requireTenant as never, userCompanyRole, legalCleared: () => true, ...over };
-  return { d, recordAck, requireTenant, userCompanyRole };
+  return { d, requireTenant, userCompanyRole };
 }
+
+describe('CONTROL: the consent-table probe really sees a write (else "nothing recorded" proves nothing)', () => {
+  it('the REAL recordSalesNavAck, with a final notice, lands ONE consent_records insert in the probe', async () => {
+    resetConsentTableProbe();
+    await recordSalesNavAck({ organizationId: ORG, initiatedBy: ADMIN_ID },
+      { transport: 'extension', shownVersion: SALESNAV_RESTRICTION_ACK.version, shownTextSha256: SALESNAV_RESTRICTION_ACK.textSha256 },
+      { notice: { ...SALESNAV_RESTRICTION_ACK, status: 'final' } });
+    expect(consentTableWrites().map((c) => c.op)).toEqual(['insert']);
+    resetConsentTableProbe();
+  });
+});
 
 describe('POST /api/salesnav/ack is retired (410), and records nothing', () => {
   it('a Company Admin, legal switch cleared, the current shown text -> 410 ACK_REPLACED_BY_AGREEMENT; nothing recorded', async () => {
@@ -50,7 +59,7 @@ describe('POST /api/salesnav/ack is retired (410), and records nothing', () => {
     await ackHandler(req, res, e.d);
     expect(res._status).toBe(410);
     expect(res._json).toEqual({ error: 'ACK_REPLACED_BY_AGREEMENT' });
-    expect(e.recordAck).not.toHaveBeenCalled();
+    expect(consentTableWrites()).toEqual([]);
   });
   it.each([
     ['under the legal stop', { legalCleared: () => false }],
@@ -61,7 +70,7 @@ describe('POST /api/salesnav/ack is retired (410), and records nothing', () => {
     await ackHandler(req, res, e.d);
     expect(res._status).toBe(410);
     expect(res._json).toEqual({ error: 'ACK_REPLACED_BY_AGREEMENT' });
-    expect(e.recordAck).not.toHaveBeenCalled();
+    expect(consentTableWrites()).toEqual([]);
   });
   it('a NON-MEMBER is refused by the tenant check first (unchanged): no 410, nothing recorded', async () => {
     const requireTenant = jest.fn(async (_q: unknown, r: any) => { r.status(403).json({ error: 'NOT_A_MEMBER' }); return null; });
@@ -70,14 +79,14 @@ describe('POST /api/salesnav/ack is retired (410), and records nothing', () => {
     await ackHandler(req, res, e.d);
     expect(requireTenant).toHaveBeenCalledTimes(1);
     expect(res._status).toBe(403);
-    expect(e.recordAck).not.toHaveBeenCalled();
+    expect(consentTableWrites()).toEqual([]);
   });
   it('a GET is still 405 (the method check is first)', async () => {
     const e = deps();
     const { req, res } = call('GET');
     await ackHandler(req, res, e.d);
     expect(res._status).toBe(405);
-    expect(e.recordAck).not.toHaveBeenCalled();
+    expect(consentTableWrites()).toEqual([]);
   });
 });
 

@@ -10,11 +10,11 @@
  * Order kept: the tenant check still comes first (a non-member learns nothing). Each case asserts its scenario EXISTS
  * (the caller passes the tenant check and the role lookup really answers that role).
  */
-const mockRecordAck = jest.fn();
-jest.mock('../../services/salesNav/restrictionAck', () => ({
-  ...jest.requireActual('../../services/salesNav/restrictionAck'),
-  recordSalesNavAck: (...a: unknown[]) => mockRecordAck(...a),
-}));
+// P2c3 (G N-d/N-g): "nothing recorded" is asserted at the consent TABLE (helpers/consentTableProbe), not by a spy on a
+// function the retired route no longer imports. Other tables delegate to the real ownedDbTable unchanged.
+jest.mock('../../db/writeOwner', () =>
+  require('../helpers/consentTableProbe').probeWriteOwner(jest.requireActual('../../db/writeOwner')));
+import { consentTableWrites, resetConsentTableProbe } from '../helpers/consentTableProbe';
 import { ackHandler, type SalesNavUiDeps } from '../../apiHandlers/salesNav/uiRoutes';
 import { SALESNAV_RESTRICTION_ACK } from '../../services/salesNav/restrictionAck';
 
@@ -38,7 +38,7 @@ function deps(userId: string, role: string | null, over: Partial<SalesNavUiDeps>
   return { d, requireTenant, userCompanyRole };
 }
 
-beforeEach(() => mockRecordAck.mockReset());
+beforeEach(() => resetConsentTableProbe());
 
 describe('POST /api/salesnav/ack is retired for EVERY role (nothing is recorded by anyone)', () => {
   it.each([
@@ -55,14 +55,14 @@ describe('POST /api/salesnav/ack is retired for EVERY role (nothing is recorded 
     await ackHandler(req, res, e.d);
     expect(res._status).toBe(410);
     expect(res._json).toEqual({ error: 'ACK_REPLACED_BY_AGREEMENT' });
-    expect(mockRecordAck).not.toHaveBeenCalled();
+    expect(consentTableWrites()).toEqual([]);
   });
   it('the legal stop does not change it: a Company Admin with the switch closed -> 410, nothing recorded', async () => {
     const e = deps(ADMIN_ID, 'COMPANY_ADMIN', { legalCleared: () => false });
     const { req, res } = call();
     await ackHandler(req, res, e.d);
     expect(res._status).toBe(410);
-    expect(mockRecordAck).not.toHaveBeenCalled();
+    expect(consentTableWrites()).toEqual([]);
   });
   it('the tenant check still comes FIRST: a non-member is refused by it (no 410, no role read, nothing recorded)', async () => {
     const userCompanyRole = jest.fn();
@@ -75,6 +75,6 @@ describe('POST /api/salesnav/ack is retired for EVERY role (nothing is recorded 
     expect(res._status).toBe(403);
     expect(res._json).toEqual({ error: 'NOT_A_MEMBER' });
     expect(userCompanyRole).not.toHaveBeenCalled();
-    expect(mockRecordAck).not.toHaveBeenCalled();
+    expect(consentTableWrites()).toEqual([]);
   });
 });

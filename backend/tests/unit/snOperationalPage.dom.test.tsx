@@ -47,7 +47,7 @@ const STOP_READINESS = {
   },
 };
 const STOP_SETUP = {
-  transport: 'extension', ack: { version: 'p0', textSha256: 'a'.repeat(64), text: 'PLACEHOLDER', status: 'placeholder' }, acked: false,
+  transport: 'extension',
   gate: { allowed: false, reason: 'legal_not_cleared' }, bound: false, readiness: STOP_READINESS,
   eligibility: {
     ...closedEligibility(['account_not_connected', 'agreement_pending', 'provider_authorisation_pending', 'no_execution_engine'], {
@@ -60,7 +60,7 @@ const STOP_SETUP = {
 
 // -- every prerequisite met (fixture only) ---------------------------------------------------------------------------
 const OPEN_SETUP = {
-  transport: 'extension', ack: { version: 'n1', textSha256: SHA, text: 'Notice', status: 'final' }, acked: true,
+  transport: 'extension',
   gate: { allowed: true, reason: 'cleared' }, bound: true,
   readiness: {
     providerAuthorisation: { extension: true, playwright: false },
@@ -274,7 +274,7 @@ describe('the SN agreement is accepted in settings (#sn-customer-agreement), nev
     expect(screen.queryByRole('button', { name: 'Accept' })).toBeNull();
   };
   it('not accepted: the gate names the Sales Navigator agreement with a link to the Customer agreement section; no notice; nothing posted', async () => {
-    serve({ ...OPEN_SETUP, acked: false, gate: { allowed: false, reason: 'tpig_agreement:required' } }, { agreements: AGREEMENTS });
+    serve({ ...OPEN_SETUP, gate: { allowed: false, reason: 'tpig_agreement:required' } }, { agreements: AGREEMENTS });
     render(<SalesNavExtract companyId={COMPANY} currentUserId={USER} />);
     const closed = await screen.findByTestId('gate-closed');
     expect(closed).toHaveTextContent('Sales Navigator agreement');

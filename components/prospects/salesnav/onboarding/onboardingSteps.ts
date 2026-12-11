@@ -277,7 +277,10 @@ function acceptedStep(i: OnboardingInput, presented: Draft, adminView: boolean |
   switch (d.state) {
     case 'current':
     case 'current_immaterial_update':
+      break;
+    // G N-c (P2c3): grace is NOT complete - a newer version awaits acceptance, and the gate never opens on grace (S2)
     case 'transition_grace':
+      agreementBlock = block('action_needed', `A newer version of the Sales Navigator agreement needs your company's acceptance${d.graceEndsAt ? ` (by ${d.graceEndsAt.slice(0, 10)})` : ''}.`, acceptNext, 'customer', acceptAction);
       break;
     case 'required':
       agreementBlock = block('action_needed', 'Your company has not accepted the Sales Navigator agreement.', acceptNext, 'customer', acceptAction);

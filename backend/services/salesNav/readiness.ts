@@ -57,15 +57,21 @@ export interface SalesNavReadinessInput {
   readonly extensionGate: SalesNavGateDecision | null;
 }
 
-export type SalesNavAgreementAcceptance = 'accepted' | 'not_accepted' | 'unreadable' | 'not_evaluated';
+/**
+ * accepted / not_accepted (accept or accept again) / unreadable ("couldn't check") / unavailable (G N-a: a DECIDED refusal
+ * that is Omnivyra's - provider_mismatch, draft_agreement, agreement_unavailable, tenant / provider unresolved,
+ * not_evaluated) / not_evaluated (the gate closed BEFORE the agreement step, or was not evaluated for this transport).
+ */
+export type SalesNavAgreementAcceptance = 'accepted' | 'not_accepted' | 'unreadable' | 'unavailable' | 'not_evaluated';
 /** P2: the company's SN agreement acceptance as the gate decided it (one classifier: contract.salesNavAgreementGateClass). */
 export function agreementAcceptanceFromGate(gate: SalesNavGateDecision | null): SalesNavAgreementAcceptance {
-  if (!gate) return 'unreadable';
+  if (!gate) return 'not_evaluated';            // G N-b: no gate for this transport (rpa /setup) - not a read failure
   if (gate.allowed === true) return 'accepted';
   const c = salesNavAgreementGateClass(String(gate.reason ?? ''));
   if (c === 'not_accepted' || c === 'changed') return 'not_accepted';
   if (c === 'unreadable') return 'unreadable';
-  return 'not_evaluated';
+  if (c === 'unavailable') return 'unavailable';  // G N-a: decided, and Omnivyra's - never "earlier steps"
+  return 'not_evaluated';                         // the gate closed before step 4 (legal / flags / notice_not_final)
 }
 
 export interface SalesNavReadinessDeps {

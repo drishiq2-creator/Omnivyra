@@ -46,14 +46,13 @@ const BOB = 'bbbbbbbb-2222-4333-8444-555555555555';
 const USER = 'cccccccc-0000-4000-8000-00000000000c';
 const TS = '2026-12-03T10:15:00.000Z';
 const json = (status: number, body: unknown) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
-const ACK = { version: 'n-1', textSha256: 'a'.repeat(64), text: 'LinkedIn may restrict accounts. Exact notice text.', status: 'final' };
 const STOP_READINESS = {
   providerAuthorisation: { extension: false, playwright: false },
   customerAgreement: { acceptance: 'not_evaluated', providerAgreement: 'draft' },
   engines: { chrome: { status: 'unavailable', reasons: ['legal_not_cleared'] }, playwright: { status: 'unavailable', reasons: ['legal_not_cleared'] } },
 };
 const setup = (gate: { allowed: boolean; reason: string }, over: Record<string, unknown> = {}) =>
-  ({ transport: 'extension', ack: ACK, acked: true, gate, bound: false, readiness: STOP_READINESS, ...over });
+  ({ transport: 'extension', gate, bound: false, readiness: STOP_READINESS, ...over });
 const OPEN = { allowed: true, reason: 'cleared' };
 const LEGAL_STOP = { allowed: false, reason: 'legal_not_cleared' };
 const notSignedIn = { detected: true, readable: true, version: '1.0.7', runtimeId: 'r', auth: { isAuthenticated: false, orgId: null, userId: null }, signedOut: null };
@@ -140,7 +139,7 @@ describe('UAT-17: pairing from the settings page\'s one sign-in (Browser extensi
     expect(note).not.toHaveTextContent("couldn't sign in. Please try again.");
   });
   it('under the LEGAL stop the settings sign-in is still offered (Omnivyra\'s own infrastructure) and nothing is redeemed unasked', async () => {
-    serve({ 'GET /api/salesnav/setup': json(200, setup(LEGAL_STOP, { acked: false })) });
+    serve({ 'GET /api/salesnav/setup': json(200, setup(LEGAL_STOP)) });
     renderSettings({ probe: async () => notSignedIn });
     expect(await within(screen.getByTestId('sn-settings-extension')).findByTestId('readiness-pair')).toBeInTheDocument();
     expect(claims()).toHaveLength(0);

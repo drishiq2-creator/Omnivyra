@@ -11,12 +11,11 @@
  * unauthorised caller is answered by auth, not by the guard; the tenant comes from the verified session; and the
  * unrelated extension routes (status, open run, pause, close, cancel) keep working under the stop.
  */
-// P2 commit 2: the REAL recordSalesNavAck is spied on - the retired /ack must never reach it, cleared or not
-const mockRecordAck = jest.fn();
-jest.mock('../../services/salesNav/restrictionAck', () => ({
-  ...jest.requireActual('../../services/salesNav/restrictionAck'),
-  recordSalesNavAck: (...a: unknown[]) => mockRecordAck(...a),
-}));
+// P2c3 (G N-d/N-g): "nothing recorded" is asserted at the consent TABLE (helpers/consentTableProbe), not by a spy on a
+// function the retired route no longer imports. Other tables delegate to the real ownedDbTable unchanged.
+jest.mock('../../db/writeOwner', () =>
+  require('../helpers/consentTableProbe').probeWriteOwner(jest.requireActual('../../db/writeOwner')));
+import { consentTableWrites, resetConsentTableProbe } from '../helpers/consentTableProbe';
 import {
   bindHandler, cancelRunExtensionHandler, closeHandler, openRunHandler, pagesHandler, pauseHandler, statusHandler,
   type SalesNavExtensionDeps,
@@ -241,7 +240,7 @@ describe('POST /ack is retired - nothing is recorded under the legal stop (or ev
     const userCompanyRole = async () => ({ role: 'COMPANY_ADMIN' as never, userId: '00000000-0000-4000-8000-0000000000ad' });
     return { deps: { requireTenant: signedIn, userCompanyRole, ...over } as SalesNavUiDeps };
   };
-  beforeEach(() => mockRecordAck.mockReset());
+  beforeEach(() => resetConsentTableProbe());
 
   it.each([...CLOSED, 'true'])('switch %p -> 410 ACK_REPLACED_BY_AGREEMENT and NO acknowledgement is written', async (v) => {
     setSwitch(v);
@@ -252,7 +251,7 @@ describe('POST /ack is retired - nothing is recorded under the legal stop (or ev
       expect(res._status).toBe(410);
       expect(res._json).toEqual({ error: 'ACK_REPLACED_BY_AGREEMENT' });
     }
-    expect(mockRecordAck).not.toHaveBeenCalled();
+    expect(consentTableWrites()).toEqual([]);
   });
   it('tenant isolation: a caller who is not a member of companyId is refused by the tenant check, never reaching the guard or the write', async () => {
     for (const v of ['true', undefined]) {
@@ -264,7 +263,7 @@ describe('POST /ack is retired - nothing is recorded under the legal stop (or ev
       expect(res._status).toBe(403);
       expect(res._json).toEqual({ error: 'FORBIDDEN' });
       expect(legalCleared).not.toHaveBeenCalled();
-      expect(mockRecordAck).not.toHaveBeenCalled();
+      expect(consentTableWrites()).toEqual([]);
     }
   });
 });

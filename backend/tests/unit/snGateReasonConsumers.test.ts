@@ -10,7 +10,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import { execFileSync } from 'child_process';
 import { salesNavAgreementGateClass } from '../../services/salesNav/contract';
-import { buildSalesNavReadiness } from '../../services/salesNav/readiness';
+import { agreementAcceptanceFromGate, buildSalesNavReadiness } from '../../services/salesNav/readiness';
 import { integrationFromGate } from '../../services/salesNav/accountEligibilityRead';
 import { evaluateRequestReadiness } from '../../services/salesNav/accountEligibility';
 import { BLOCKER_TEXT } from '../../../components/prospects/salesnav/request/requestReadinessText';
@@ -54,6 +54,16 @@ describe('every consumer: unreadable is "try again", never "accept"', () => {
       expect(readinessReasons(r)).toContain('provider_agreement_unavailable');
       expect(readinessReasons(r)).not.toContain('gate_not_checked');
     }
+  });
+  it('G N-a / N-b: readiness acceptance - Omnivyra-owned -> unavailable (never "earlier steps"); no gate -> not_evaluated', () => {
+    expect(agreementAcceptanceFromGate(null)).toBe('not_evaluated');                       // N-b: rpa /setup, no gate
+    for (const r of OMNIVYRA) expect(agreementAcceptanceFromGate({ allowed: false, reason: r })).toBe('unavailable');
+    expect(agreementAcceptanceFromGate({ allowed: false, reason: UNREADABLE })).toBe('unreadable');
+    for (const r of [...NOT_ACCEPTED, ...CHANGED]) expect(agreementAcceptanceFromGate({ allowed: false, reason: r })).toBe('not_accepted');
+    for (const r of ['legal_not_cleared', 'tenant_flag_off:salesnav_extraction', 'notice_not_final']) {
+      expect(agreementAcceptanceFromGate({ allowed: false, reason: r })).toBe('not_evaluated');   // closed before step 4
+    }
+    expect(agreementAcceptanceFromGate({ allowed: true, reason: 'cleared' })).toBe('accepted');
   });
   it('account eligibility (salesNav/accountEligibilityRead.ts)', () => {
     expect(integrationFromGate({ allowed: false, reason: UNREADABLE })).toBe('unreadable');
