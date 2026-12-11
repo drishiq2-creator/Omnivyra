@@ -89,6 +89,13 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
   if (!(await requireSuperAdminAccess(req, res))) return;
 
+  // PL-256 Step 1: the page's mount-time auth probe asks only "may I?". It runs the SAME auth check above and then
+  // answers 204 with NO body and NO content_analytics read: the page no longer scans the whole table twice per load,
+  // and a probe can no longer fail on the read (so an unreadable table never reads as an auth problem).
+  if (req.query?.probe === '1') {
+    return res.status(204).end();
+  }
+
   try {
     const read = await readAllAnalyticsRows();
     if (read.ok === false) {

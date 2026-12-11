@@ -32,7 +32,7 @@ import {
   KNOWN_APIS,
 } from './super-admin.types';
 import { fetchWithAuth } from '../components/community-ai/fetchWithAuth';
-import { classifyAuthFailure, isRecoverableAuthFailure } from '../lib/security/superAdminAuthFailure';
+import { INITIAL_PROBE_URL, interpretInitialProbe } from '../lib/superAdmin/initialProbe';
 import { performSuperAdminWrite } from '../lib/security/superAdminWrite';
 
 const SuperAdminTabLoader = () => (
@@ -189,18 +189,21 @@ export default function SuperAdminPanel() {
     // boot the operator — those surface inline via the per-tab auth banner.
     void (async () => {
       try {
-        const r = await fetchWithAuth('/api/super-admin/analytics-summary');
-        if (r.ok) return;
-        const failure = await classifyAuthFailure(r);
-        if (failure.kind === 'not_authenticated') {
+        // PL-256: ?probe=1 = the same auth check, no table read (was a second whole-table scan per load).
+        const r = await fetchWithAuth(INITIAL_PROBE_URL);
+        const probe = await interpretInitialProbe(r);
+        if (probe.action === 'redirect_login') {
           console.warn('[super-admin] initial probe → not_authenticated, redirecting', {
-            correlationId: failure.correlationId,
+            correlationId: probe.correlationId,
           });
           window.location.href = '/super-admin/login';
           return;
         }
-        if (isRecoverableAuthFailure(failure)) {
-          setAuthError(`Initial super-admin probe denied (${failure.kind}${'capability' in failure && failure.capability ? `: ${failure.capability}` : ''}).`);
+        if (probe.action === 'banner') {
+          setAuthError(probe.message);
+        } else if (probe.action === 'ignore_server_error') {
+          // A server error is not an auth outcome: no auth banner (PL-256 / G F3).
+          console.warn('[super-admin] initial probe server error (not an auth denial)', { status: probe.status });
         }
       } catch (err) {
         // Network blip — DO NOT log the operator out. Surface a banner;
