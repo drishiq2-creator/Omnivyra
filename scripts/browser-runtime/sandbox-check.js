@@ -15,8 +15,10 @@
  *                              field - Seccomp 2 while the parent is unfiltered;
  *                            - NoNewPrivs 1 while the parent is 0. (Parent already 1: recorded as non-discriminating,
  *                              never counted as evidence; the two checks above must still hold.)
- *   --expect=unsandboxed   FAILING CONTROL for the same probe: a renderer with the identity uid_map AND a renderer with
- *                          NoNewPrivs != 1 (the checks above can tell the difference here)
+ *   --expect=unsandboxed   FAILING CONTROL for the same probe: a renderer with the identity uid_map AND (with filter
+ *                          counts) a renderer with no seccomp filter beyond the parent's. NoNewPrivs: Chromium sets it
+ *                          on its children even with --no-sandbox, so when every renderer has it, it is recorded as
+ *                          non-discriminating (a note, never evidence); the sandboxed side still requires it.
  *   --expect=refused       BROWSER_SANDBOX_REFUSED and no Chromium process at all (live or zombie)
  *   --selftest             parser and judge checks only (any OS, no browser)
  *
@@ -126,10 +128,14 @@ function judge(expect, facts) {
     if (!renderers.some((r) => r.uidMapIdentity)) reasons.push('no renderer with the identity uid_map: the probe cannot tell sandboxed from unsandboxed');
     // G R2-3: symmetric with the sandboxed side - NoNewPrivs is evidence (and so needs a control) only where the parent
     // does not already have it.
+    // ROOT-1 r7b (CI 48722180986): Chromium sets NoNewPrivs 1 on its children even with --no-sandbox, so an
+    // unsandboxed renderer can have it too. Then NoNewPrivs cannot discriminate: record that as a note, never as
+    // evidence. The proof rests on uid_map (required above) and the seccomp-filter control (required below); the
+    // sandboxed side still REQUIRES NoNewPrivs 1 as a necessary condition, unchanged.
     if (parent && parent.noNewPrivs === '1') {
       notes.push('parent already NoNewPrivs 1: NoNewPrivs is not evidence here');
-    } else if (!renderers.some((r) => r.noNewPrivs !== '1')) {
-      reasons.push('no renderer with NoNewPrivs != 1: the NoNewPrivs check cannot tell sandboxed from unsandboxed');
+    } else if (renderers.length > 0 && !renderers.some((r) => r.noNewPrivs !== '1')) {
+      notes.push('every unsandboxed renderer has NoNewPrivs 1 (Chromium sets it even with --no-sandbox): NoNewPrivs is not evidence here');
     }
     // G R2-3: the in-run failing control for the seccomp-filter discriminator - an unsandboxed renderer must have NO
     // filter beyond the parent's, else "more filters than the parent" proves nothing in this run.
@@ -167,7 +173,9 @@ function selftest() {
   assert.strictEqual(judge('sandboxed', { ...sb, parent: { ...parent, seccomp: '2', seccompFilters: 1 }, procs: [r()] }).ok, false);
   const u = (o) => r({ uidMapIdentity: true, noNewPrivs: '0', seccomp: '0', seccompFilters: 0, ...o });
   assert.strictEqual(judge('unsandboxed', { chromiumSandbox: false, parent, procs: [u()] }).ok, true);
-  assert.strictEqual(judge('unsandboxed', { chromiumSandbox: false, parent, procs: [u({ noNewPrivs: '1' })] }).ok, false);
+  assert.strictEqual(judge('unsandboxed', { chromiumSandbox: false, parent, procs: [u({ noNewPrivs: '1' })] }).ok, true);
+  assert.strictEqual(judge('unsandboxed', { chromiumSandbox: false, parent, procs: [u({ noNewPrivs: '1', uidMapIdentity: false })] }).ok, false);
+  assert.strictEqual(judge('unsandboxed', { chromiumSandbox: false, parent, procs: [] }).ok, false);
   assert.strictEqual(judge('unsandboxed', { chromiumSandbox: false, parent, procs: [u({ seccomp: '2', seccompFilters: 1 })] }).ok, false);
   assert.strictEqual(judge('unsandboxed', { chromiumSandbox: false, parent: { ...parent, noNewPrivs: '1' }, procs: [u({ noNewPrivs: '1' })] }).ok, true);
   assert.strictEqual(judge('refused', { refusedCode: 'BROWSER_SANDBOX_REFUSED', parent, procs: [] }).ok, true);

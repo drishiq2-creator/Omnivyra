@@ -161,11 +161,67 @@ describe('sandbox-check.js judge (pure) - G F-4: evidence must DIFFER from the h
   });
   // The control's renderers: what an UNsandboxed Chromium looks like - identity map, no own NoNewPrivs, no own filter.
   const c = (o: object = {}) => r({ uidMapIdentity: true, noNewPrivs: '0', seccomp: '0', seccompFilters: 0, ...o });
-  it('G F-4 control: needs a renderer with the identity map AND (parent NoNewPrivs 0) one with NoNewPrivs != 1', () => {
+  it('G F-4 control: needs a renderer with the identity map (an own user namespace fails the control)', () => {
     const ctl = { chromiumSandbox: false, parent: PARENT };
     expect(check.judge('unsandboxed', { ...ctl, procs: [c()] }).ok).toBe(true);
-    expect(check.judge('unsandboxed', { ...ctl, procs: [c({ noNewPrivs: '1' })] }).ok).toBe(false);
     expect(check.judge('unsandboxed', { ...ctl, procs: [c({ uidMapIdentity: false })] }).ok).toBe(false);
+  });
+  // CI 48722180986 job 149771008973: Chromium sets NoNewPrivs 1 on its children even with --no-sandbox, so an
+  // unsandboxed renderer has NoNewPrivs 1 too. NoNewPrivs therefore cannot tell the two apart: the control records
+  // that as a note (never as evidence) and the proof rests on uid_map + seccomp filters, which it still requires.
+  const NNP_NOT_EVIDENCE = 'every unsandboxed renderer has NoNewPrivs 1 (Chromium sets it even with --no-sandbox): NoNewPrivs is not evidence here';
+  it('ROOT-1 r7b: renderer NoNewPrivs 1 while unsandboxed is recorded as non-discriminating, not a control failure', () => {
+    const v = check.judge('unsandboxed', { chromiumSandbox: false, parent: PARENT, procs: [c({ noNewPrivs: '1' })] });
+    expect(v).toMatchObject({ ok: true, reasons: [] });
+    expect(v.notes).toContain(NNP_NOT_EVIDENCE);
+    // a renderer that DOES differ (NoNewPrivs 0): no note, NoNewPrivs did discriminate in this run
+    expect(check.judge('unsandboxed', { chromiumSandbox: false, parent: PARENT, procs: [c()] }).notes).not.toContain(NNP_NOT_EVIDENCE);
+  });
+  it('ROOT-1 r7b CONTROL: with NoNewPrivs non-discriminating, the control still FAILS when uid_map or seccomp filters cannot discriminate', () => {
+    const nnp1 = (o: object = {}) => c({ noNewPrivs: '1', ...o });
+    const ownNs = check.judge('unsandboxed', { chromiumSandbox: false, parent: PARENT, procs: [nnp1({ uidMapIdentity: false })] });
+    expect(ownNs.ok).toBe(false);
+    expect(ownNs.reasons.join(' ')).toMatch(/identity uid_map/);
+    const filtered = check.judge('unsandboxed', { chromiumSandbox: false, parent: PARENT, procs: [nnp1({ seccomp: '2', seccompFilters: 1 })] });
+    expect(filtered.ok).toBe(false);
+    expect(filtered.reasons.join(' ')).toMatch(/seccomp filter/);
+    expect(check.judge('unsandboxed', { chromiumSandbox: true, parent: PARENT, procs: [nnp1()] }).ok).toBe(false);
+  });
+  describe('ROOT-1 r7b: the exact CI tables (run 48722180986, job 149771008973)', () => {
+    const P = (pid: number, type: string, uidMapIdentity: boolean, seccomp: string, seccompFilters: number, noNewPrivs: string) =>
+      ({ pid, type, state: 'S', uidMapIdentity, seccomp, seccompFilters, noNewPrivs, environReadable: true, secretEnvKeys: [] });
+    const parent = { seccomp: '0', seccompFilters: 0, noNewPrivs: '0' };
+    const sandboxedRun = {
+      decision: { kind: 'sandboxed', chromiumSandbox: true, uid: 10001 }, chromiumSandbox: true, parent,
+      procs: [P(22, 'browser', true, '0', 0, '0'), P(25, 'zygote', true, '0', 0, '1'), P(26, 'zygote', false, '0', 0, '1'),
+        P(28, 'zygote', false, '0', 0, '1'), P(46, 'gpu-process', true, '0', 0, '1'), P(59, 'utility', true, '0', 0, '1'),
+        P(70, 'renderer', false, '2', 1, '1')],
+    };
+    const optOutRun = {
+      decision: { kind: 'unsandboxed_opt_out', chromiumSandbox: false, uid: 10001 }, chromiumSandbox: false, parent,
+      procs: [P(20, 'browser', true, '0', 0, '0'), P(22, 'zygote', true, '0', 0, '1'), P(23, 'zygote', true, '0', 0, '1'),
+        P(38, 'gpu-process', true, '0', 0, '1'), P(51, 'utility', true, '0', 0, '1'), P(62, 'renderer', true, '0', 0, '1')],
+    };
+    it('the opt-out table now meets the FAILING CONTROL (was "no renderer with NoNewPrivs != 1"), with the note', () => {
+      const v = check.judge('unsandboxed', optOutRun);
+      expect(v).toMatchObject({ ok: true, reasons: [] });
+      expect(v.notes).toContain(NNP_NOT_EVIDENCE);
+    });
+    it('the sandboxed table still meets --expect=sandboxed, unchanged', () => {
+      expect(check.judge('sandboxed', sandboxedRun)).toMatchObject({ ok: true, reasons: [], notes: [] });
+    });
+    it('UNCHANGED sandboxed side: the opt-out table judged as sandboxed fails on every signal it failed on before', () => {
+      expect(check.judge('sandboxed', optOutRun).reasons).toEqual([
+        'decision unsandboxed_opt_out',
+        'chromiumSandbox not true',
+        'renderer 62 has the identity uid_map (no user namespace)',
+        'renderer 62 Seccomp=0',
+        "renderer 62 has no seccomp filter beyond the parent's (0 <= 0)",
+      ]);
+      // and NoNewPrivs is still REQUIRED on the sandboxed side: a sandboxed-looking renderer without it fails
+      const noNnp = { ...sandboxedRun, procs: [P(70, 'renderer', false, '2', 1, '0')] };
+      expect(check.judge('sandboxed', noNnp).reasons).toEqual(['renderer 70 NoNewPrivs=0']);
+    });
   });
   it('G R2-3: with the parent ALREADY at NoNewPrivs 1 the control does not require NoNewPrivs != 1 (mirrors the sandboxed side) - it notes it', () => {
     const nnpParent = { seccomp: '0', seccompFilters: 0, noNewPrivs: '1' };
