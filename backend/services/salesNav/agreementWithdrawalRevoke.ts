@@ -155,7 +155,8 @@ export async function runSalesNavWithdrawalRevoke(
     const wrote = await insertChecked(table, {
       company_id: companyForAudit, actor_user_id: null, actor_type: 'system', action: SALESNAV_WITHDRAWAL_AUDIT_ACTION,
       resource_type: 'tpig_agreement', resource_id: consentRecordId, severity: 'info',
-      metadata: { organization_id: organizationId, consent_record_id: consentRecordId, outcome: 'still_covered', state: decision.state },
+      // G L-4: complete:true - the PL-259 reconcile treats outcome 'still_covered' as done
+      metadata: { organization_id: organizationId, consent_record_id: consentRecordId, outcome: 'still_covered', state: decision.state, complete: true },
     });
     if (!wrote) console.warn('[salesnav] withdrawal still_covered info row NOT written', { organizationId, consentRecordId });
     return { kind: 'still_covered' };
@@ -184,6 +185,8 @@ export async function runSalesNavWithdrawalRevoke(
   // G F-5: a binding whose user id is null / not a UUID is NOT silently dropped
   else if (bindings.some((b) => typeof b.user_id !== 'string' || !UUID.test(b.user_id))) incomplete.push('signal_binding_user_invalid');
   if (admins === null) incomplete.push('signal_admins_unreadable');
+  // G L-3: an admin id that is not a UUID is NOT silently dropped (same rule as the bindings)
+  else if (admins.some((u) => typeof u !== 'string' || !UUID.test(u))) incomplete.push('signal_admin_user_invalid');
   if (company !== 'unreadable' && (bindings !== null || admins !== null)) {
     const fromBindings = (bindings ?? []).map((b) => b.user_id).filter((u): u is string => typeof u === 'string' && UUID.test(u));
     const fromAdmins = (admins ?? []).filter((u) => typeof u === 'string' && UUID.test(u));
@@ -335,9 +338,14 @@ export function salesNavWithdrawalRevokeHook(deps: WithdrawalRevokeDeps = {}) {
     name: SALESNAV_WITHDRAWAL_REVOKE_SLOT,
     run: async (ctx: PostCommitContext): Promise<WithdrawalRevokeOutcome> => {
       const out = await runSalesNavWithdrawalRevoke(ctx.organizationId, ctx.result.consentRecordId, deps);
-      // the hook runs right after THIS consent row was withdrawn: not finding it is a read inconsistency, not a no-op
+      // the hook runs right after THIS consent row was withdrawn: not finding it is a read inconsistency, not a no-op.
+      // G L-1: record it FIRST (a critical row with the re-run hint), then throw. A manual wrong-id re-run of
+      // runSalesNavWithdrawalRevoke itself stays silent (it only returns consent_not_found).
       if (out.kind === 'consent_not_found') {
-        throw new SalesNavWithdrawalRevokeIncomplete(ctx.organizationId, ctx.result.consentRecordId, ['consent_not_found']);
+        const recorded = await finish(deps.table ?? ownedDbTable, ctx.organizationId, ctx.result.consentRecordId, ['consent_not_found'],
+          { users: 0, recorded: 0 }, { revoked: 0, unconfirmed: [] }, { closed: 0, alreadyEnded: 0 });
+        throw new SalesNavWithdrawalRevokeIncomplete(ctx.organizationId, ctx.result.consentRecordId,
+          recorded.kind === 'revoked_and_closed' ? recorded.incomplete : ['consent_not_found']);
       }
       if (out.kind === 'revoked_and_closed' && !out.complete) {
         throw new SalesNavWithdrawalRevokeIncomplete(ctx.organizationId, ctx.result.consentRecordId, out.incomplete);

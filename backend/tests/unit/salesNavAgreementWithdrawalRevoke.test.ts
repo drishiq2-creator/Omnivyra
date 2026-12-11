@@ -124,7 +124,7 @@ describe('decision F: the pinned no-ops (nothing revoked, closed, signalled or r
     expect(w.started()).toHaveLength(0);
     expect(w.audit()).toHaveLength(1);
     expect(w.audit()[0]).toMatchObject({ severity: 'info', resource_id: CONSENT,
-      metadata: { organization_id: ORG, consent_record_id: CONSENT, outcome: 'still_covered', state: 'current' } });
+      metadata: { organization_id: ORG, consent_record_id: CONSENT, outcome: 'still_covered', state: 'current', complete: true } });
   });
 
   it('G F-5: a consent id this company does not hold -> consent_not_found (distinct, never not_salesnav); the hook throws on it', async () => {
@@ -135,8 +135,15 @@ describe('decision F: the pinned no-ops (nothing revoked, closed, signalled or r
     // the same id under ANOTHER company is not this company's row either (tenant-scoped read)
     w.db.t.consent_records.push({ id: other, organization_id: OTHER_ORG, capability: 'tpig_provider_agreement', revoked_at: T0.toISOString() });
     expect(await runSalesNavWithdrawalRevoke(ORG, other, w.deps)).toEqual({ kind: 'consent_not_found' });
+    // a MANUAL wrong-id re-run stays silent (G L-1)
+    expect(w.audit()).toHaveLength(0);
     await expect(salesNavWithdrawalRevokeHook(w.deps).run({ organizationId: ORG, kind: 'unknown', providerKey: null,
       result: { replayed: false, consentRecordId: other, documentId: '' } })).rejects.toBeInstanceOf(SalesNavWithdrawalRevokeIncomplete);
+    // G L-1: the HOOK records it before throwing - one critical row with the re-run hint
+    expect(w.audit()).toHaveLength(1);
+    expect(w.audit()[0]).toMatchObject({ severity: 'critical', resource_id: other, metadata: {
+      organization_id: ORG, consent_record_id: other, complete: false, incomplete: ['consent_not_found'],
+      rerun: 'runSalesNavWithdrawalRevoke(organization_id, consent_record_id)' } });
     expect(w.revoke).not.toHaveBeenCalled();
   });
 });
@@ -396,6 +403,17 @@ describe('decision F, G round: an unreadable seal, admins, invalid bindings, run
     const out = await runSalesNavWithdrawalRevoke(ORG, CONSENT, w.deps);
     expect(incompleteOf(out)).toContain('signal_admins_unreadable');
     expect(w.signals().map((s) => s.resource_id).sort()).toEqual([USER, USER2].sort());
+  });
+
+  it('G L-3: an admin id that is not a UUID -> incomplete (signal_admin_user_invalid), never silently dropped; valid admins still signalled', async () => {
+    const w = world();
+    await seedRuns(w);
+    const admin = '99999999-9999-4999-8999-999999999999';
+    w.listAdmins.mockResolvedValue([admin, 'not-a-uuid']);
+    const out = await runSalesNavWithdrawalRevoke(ORG, CONSENT, w.deps);
+    expect(incompleteOf(out)).toContain('signal_admin_user_invalid');
+    expect(w.signals().some((s) => s.resource_id === admin)).toBe(true);
+    expect(w.signals().some((s) => s.resource_id === 'not-a-uuid')).toBe(false);
   });
 
   it('G F-5: a binding with a null / non-UUID user id -> incomplete (signal_binding_user_invalid), never silently dropped', async () => {

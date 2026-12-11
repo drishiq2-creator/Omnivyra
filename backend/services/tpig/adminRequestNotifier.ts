@@ -15,20 +15,37 @@ export class AdminListUnreadable extends Error {
   constructor() { super('tpig: company admin list unreadable'); this.name = 'AdminListUnreadable'; }
 }
 
-/** Active COMPANY_ADMIN / ADMIN user ids of the company. Throws AdminListUnreadable when the read did not answer. */
+/** Rows per page and the page cap of listActiveCompanyAdminIds (G L-2: the cap refuses, it never truncates). */
+export const ADMIN_LIST_PAGE = 500;
+export const ADMIN_LIST_MAX_PAGES = 20;
+
+/**
+ * Active COMPANY_ADMIN / ADMIN user ids of the company. Throws AdminListUnreadable when a read did not answer.
+ * G L-2 (decision F review): the role filter is applied in JS (normalizeRole accepts several stored spellings), so a
+ * single `.limit(500)` BEFORE it could silently drop admins of a company with more active role rows. Every active role
+ * row is now read in ordered pages until a short page; more than ADMIN_LIST_MAX_PAGES pages throws AdminListUnreadable
+ * - never a partial list.
+ */
 export async function listActiveCompanyAdminIds(organizationId: string): Promise<string[]> {
-  let res: { data?: unknown; error?: unknown; status?: number };
-  try {
-    res = (await ownedDbTable('user_company_roles').select('user_id, role')
-      .eq('company_id', organizationId).eq('status', 'active').limit(500)) as typeof res;
-  } catch {
-    throw new AdminListUnreadable();
+  const ids = new Set<string>();
+  for (let page = 0; page < ADMIN_LIST_MAX_PAGES; page++) {
+    let res: { data?: unknown; error?: unknown; status?: number };
+    try {
+      res = (await ownedDbTable('user_company_roles').select('user_id, role')
+        .eq('company_id', organizationId).eq('status', 'active')
+        .order('user_id', { ascending: true }).order('role', { ascending: true })
+        .range(page * ADMIN_LIST_PAGE, page * ADMIN_LIST_PAGE + ADMIN_LIST_PAGE - 1)) as typeof res;
+    } catch {
+      throw new AdminListUnreadable();
+    }
+    if (res.error || (res.status !== 200 && res.status !== 206) || !Array.isArray(res.data)) throw new AdminListUnreadable();
+    const rows = res.data as Array<{ user_id?: unknown; role?: unknown }>;
+    for (const r of rows) {
+      if (typeof r.user_id === 'string' && normalizeRole(typeof r.role === 'string' ? r.role : null) === Role.COMPANY_ADMIN) ids.add(r.user_id);
+    }
+    if (rows.length < ADMIN_LIST_PAGE) return [...ids];
   }
-  if (res.error || (res.status !== 200 && res.status !== 206) || !Array.isArray(res.data)) throw new AdminListUnreadable();
-  const ids = (res.data as Array<{ user_id?: unknown; role?: unknown }>)
-    .filter((r) => typeof r.user_id === 'string' && normalizeRole(typeof r.role === 'string' ? r.role : null) === Role.COMPANY_ADMIN)
-    .map((r) => r.user_id as string);
-  return [...new Set(ids)];
+  throw new AdminListUnreadable();
 }
 
 export const TPIG_REQUEST_NOTIFICATION_TYPE = 'tpig_agreement_requested';
