@@ -102,7 +102,8 @@ describeChromium('adversarial synthetic pages vs the browser security boundary (
   let udpPackets = 0;
 
   beforeAll(async () => {
-    __setBrowserRuntimeEnvForTests({ OMNIVYRA_BROWSER_RUNTIME: 'worker' });
+    // DIAG 9.8 matrix (PL-251 diag branch only): DIAG_98_OPT_OUT=true launches through the sandbox opt-out
+    __setBrowserRuntimeEnvForTests({ OMNIVYRA_BROWSER_RUNTIME: 'worker', OMNIVYRA_BROWSER_ALLOW_UNSANDBOXED_ROOT: process.env.DIAG_98_OPT_OUT === 'true' ? 'true' : undefined });
     internal = net.createServer((s) => { internalConnections += 1; s.on('error', () => undefined); s.destroy(); });
     await new Promise<void>((r) => internal.listen(0, '127.0.0.1', () => r()));
     internalPort = (internal.address() as net.AddressInfo).port;
@@ -268,7 +269,7 @@ describeChromium('adversarial synthetic pages vs the browser security boundary (
       // Playwright's serviceWorkers:'block' only replaces navigator.serviceWorker.register in the main world (an own
       // property); the page bypasses it through the prototype. The egress proxy must still stop the script fetch.
       window.__sw = navigator.serviceWorker ? ServiceWorkerContainer.prototype.register.call(navigator.serviceWorker, '/sw.js').then(function(){ return 'registered'; }, function(e){ return 'blocked'; }) : Promise.resolve('no_api');
-      try { var pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:127.0.0.1:${udpPort}' }] }); pc.createDataChannel('x'); pc.createOffer().then(function(o){ return pc.setLocalDescription(o); }); } catch (e) {}
+      try { var pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:127.0.0.1:${udpPort}' }] }); window.__ice = { n: 0, c: [], state: 'new' }; pc.onicecandidate = function(e){ if (e.candidate) { window.__ice.n++; window.__ice.c.push(e.candidate.candidate); } }; pc.onicegatheringstatechange = function(){ window.__ice.state = pc.iceGatheringState; }; pc.createDataChannel('x'); pc.createOffer().then(function(o){ return pc.setLocalDescription(o); }); } catch (e) {}
     </script>`;
     const fx: Fx = new Map([[P0.pageUrl, html(fixture({ body }))]]);
     const tcp0 = internalConnections;
@@ -281,6 +282,7 @@ describeChromium('adversarial synthetic pages vs the browser security boundary (
     expect(await s.h.page.evaluate('navigator.serviceWorker ? navigator.serviceWorker.getRegistrations().then(function(r){ return r.length; }) : 0')).toBe(0);
     expect(internalConnections - tcp0).toBe(0);
     const secureUdp = udpPackets - udp0;
+    const secureIce = await s.h.page.evaluate('JSON.stringify(window.__ice || null)').catch((e: Error) => `eval_failed:${e.message}`);
     expect(secureUdp).toBe(0);
     expect(s.h.blockedHosts()).toEqual(expect.arrayContaining(['127.0.0.1']));
     await s.h.close();
@@ -294,6 +296,8 @@ describeChromium('adversarial synthetic pages vs the browser security boundary (
     expect(internalConnections - tcp1).toBeGreaterThan(0);
     expect(await Promise.race([c.page.evaluate('window.__sw'), waitMs(5_000).then(() => 'pending')])).toBe('registered');
     const controlUdp = udpPackets - udp1;
+    const controlIce = await c.page.evaluate('JSON.stringify(window.__ice || null)').catch((e: Error) => `eval_failed:${e.message}`);
+    console.info(`[diag98] opt_out=${process.env.DIAG_98_OPT_OUT === 'true'} secureUdp=${secureUdp} controlUdp=${controlUdp} secureIce=${secureIce} controlIce=${controlIce}`);
     console.info(`[browserSecurityAdversarial] 9.8 WebRTC UDP packets: secure=${secureUdp} control=${controlUdp} (switch ${SECURE_BROWSER_ARGS[0]})`);
     expect(SECURE_BROWSER_ARGS).toContain('--force-webrtc-ip-handling-policy=disable_non_proxied_udp');
     expect(controlUdp).toBeGreaterThan(0);   // the failing control: unprotected WebRTC DOES send UDP here

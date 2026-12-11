@@ -342,3 +342,84 @@ jobs:
           path: out/
           retention-days: 14
           if-no-files-found: warn
+
+  # PL-251 diag branch only (never merged): r7d run 48775803698 failed 9.8's control (controlUdp=0) ONLY inside the image.
+  # Discriminator: 9.8 alone, 2x2 = {--network none, a docker --internal network (a real eth0, NO egress)} x
+  # {sandbox ON, the opt-out}. Each cell prints the ICE candidates the secure and control pages gathered. Cells never
+  # fail the job on 9.8's result (this records); a cell that did not reach 9.8 (no ICE line) DOES fail it.
+  webrtc-98-matrix:
+    name: DIAG 9.8 WebRTC control - network x sandbox matrix
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      IMAGE: omnivyra-worker-webrtc98:${{ github.sha }}
+      LIMITS_BASE: --memory=3g --memory-swap=3g --pids-limit=1024 --cpus=2
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build Dockerfile.worker
+        run: docker build --file Dockerfile.worker --tag "$IMAGE" .
+
+      - name: Sandbox provisioning (same as the nonroot-sandbox job)
+        run: |
+          mkdir -p out && chmod 0777 out
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          if docker run --rm --network none $LIMITS_BASE --entrypoint unshare "$IMAGE" --user --map-root-user --pid --net --fork true; then
+            echo "SANDBOX_OPTS=" >> "$GITHUB_ENV"
+          else
+            echo "SANDBOX_OPTS=--security-opt seccomp=unconfined" >> "$GITHUB_ENV"
+          fi
+          docker network create --internal diag98-internal
+          docker run --rm --network diag98-internal $LIMITS_BASE --entrypoint sh "$IMAGE" -c 'cat /proc/net/route; cat /proc/net/dev' | tee out/internal-net.txt
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies (for the suite only)
+        run: npm ci
+
+      - name: 9.8 in four cells
+        run: |
+          KEY=$(node -e "process.stdout.write(require('crypto').randomBytes(32).toString('hex'))")
+          missing=0
+          for net in none diag98-internal; do
+            for mode in sandboxed optout; do
+              cell="net-${net}_${mode}"
+              OPT=""; [ "$mode" = optout ] && OPT="-e DIAG_98_OPT_OUT=true"
+              set +e
+              docker run --rm --network "$net" $LIMITS_BASE $SANDBOX_OPTS $OPT -v "$PWD:/repo:ro" -w /repo \
+                -e CI=true -e ENCRYPTION_KEY="$KEY" \
+                -e SUPABASE_URL=https://placeholder.supabase.co -e SUPABASE_SERVICE_ROLE_KEY=ci-hermetic-placeholder-service-role-key \
+                -e NEXT_PUBLIC_SUPABASE_URL=https://placeholder.supabase.co -e NEXT_PUBLIC_SUPABASE_ANON_KEY=ci-hermetic-placeholder-anon-key \
+                -e REDIS_URL=redis://localhost:6379 -e OPENAI_API_KEY=sk-ci-hermetic-placeholder \
+                "$IMAGE" node ./node_modules/jest/bin/jest.js --runInBand --forceExit --ci --cacheDirectory=/tmp/jest-cache \
+                  --runTestsByPath backend/tests/unit/browserSecurityAdversarial.test.ts -t '9\.8 sub-resources' \
+                > "out/$cell.log" 2>&1
+              rc=$?
+              set -e
+              ice=$(grep -o '\[diag98\].*' "out/$cell.log" | tr '\n' ' ' || true)
+              echo "$cell rc=$rc $ice" | tee -a out/matrix.txt
+              grep -q '\[diag98\] opt_out=' "out/$cell.log" || { echo "$cell DID NOT REACH 9.8"; missing=1; }
+            done
+          done
+          exit $missing
+
+      - name: Summary
+        if: always()
+        run: |
+          { echo "## DIAG 9.8 WebRTC matrix"; echo '```'; cat out/matrix.txt out/internal-net.txt 2>/dev/null || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diag-webrtc98-${{ github.run_id }}
+          path: out/
+          retention-days: 14
+          if-no-files-found: warn
