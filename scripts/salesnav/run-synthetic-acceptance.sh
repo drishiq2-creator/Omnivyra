@@ -2,7 +2,7 @@
 # SN-SYNTHETIC-ACCEPTANCE runner (round 32). SYNTHETIC ONLY: no LinkedIn, no network, no production, no .env read.
 #
 #   1. builds a THROWAWAY local PostgreSQL 17 cluster (loopback only) and applies the Sales Navigator migrations of THIS
-#      worktree (073, 074, 20270315000020 / 060 / 080, 20270316000050, 20270316000060) on a minimal Supabase-shaped
+#      worktree (073, 074, 20270315000010 / 020 / 060 / 080, 20270316000050, 20270316000060) on a minimal Supabase-shaped
 #      bootstrap (roles, auth.role(), a companies table, a consent_records STAND-IN for 060) into a TEMPLATE database;
 #   2. runs backend/tests/acceptance/salesNavSyntheticAcceptance*.test.ts against a fresh copy of it;
 #   3. runs the mutation checks (each against its own fresh copy) unless SN_ACCEPT_SKIP_MUTANTS=1;
@@ -68,6 +68,30 @@ CREATE SCHEMA auth; GRANT USAGE ON SCHEMA auth TO anon, authenticated, service_r
 CREATE FUNCTION auth.role() RETURNS text LANGUAGE sql STABLE AS $f$ SELECT 'service_role'::text $f$;
 -- the tenant table the Sales Navigator migrations reference (synthetic rows only, inserted by the suites)
 CREATE TABLE public.companies (id uuid PRIMARY KEY, name text);
+-- 2026-12-11 (YT-01 triage of the 6615a7a34 / fe3acbff5 runs): the submission path now reads the company as
+-- service_role (SELECT id FROM companies ...). Supabase's default privileges give service_role that read; this
+-- stand-in had no grant, so every submission answered 503 STORE_UNREADABLE ("permission denied for table companies").
+GRANT SELECT ON public.companies TO service_role;
+-- 20270315000010 (the RPA session store, read by engine selection / session availability) needs the phase-7 table
+-- and the audit table. STAND-INS with the real columns: rpa_sessions = 20260527_phase7_rpa_operations (its own
+-- community_ai_actions ALTER is out of scope); audit_events = 20260679 (website_id kept, its FK to websites dropped).
+CREATE TABLE public.rpa_sessions (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(), organization_id uuid NOT NULL, platform text NOT NULL,
+  storage_state jsonb NOT NULL, account_tier text, last_login_at timestamptz, expires_at timestamptz,
+  last_verified_at timestamptz, created_at timestamptz NOT NULL DEFAULT now(), updated_at timestamptz NOT NULL DEFAULT now());
+CREATE UNIQUE INDEX uq_rpa_sessions_org_platform ON public.rpa_sessions (organization_id, platform);
+ALTER TABLE public.rpa_sessions ENABLE ROW LEVEL SECURITY;
+CREATE POLICY "service_role_all" ON public.rpa_sessions FOR ALL USING (auth.role() = 'service_role');
+GRANT SELECT, INSERT, UPDATE, DELETE ON public.rpa_sessions TO service_role;
+CREATE TABLE public.audit_events (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  company_id uuid NULL REFERENCES public.companies(id) ON DELETE SET NULL, website_id uuid NULL,
+  actor_user_id uuid NULL, actor_type text NOT NULL DEFAULT 'system', action text NOT NULL, resource_type text NOT NULL,
+  resource_id text NULL, severity text NOT NULL DEFAULT 'info', metadata jsonb NOT NULL DEFAULT '{}'::jsonb,
+  ip_hash text NULL, user_agent text NULL, created_at timestamptz NOT NULL DEFAULT now(),
+  CONSTRAINT audit_events_actor_type_check CHECK (actor_type IN ('user','system','plugin','worker')),
+  CONSTRAINT audit_events_severity_check CHECK (severity IN ('info','warning','critical')));
+GRANT SELECT, INSERT ON public.audit_events TO service_role;
 -- 20270316000060 reads the TPIG ledger: a STAND-IN with the real consent_records columns (20260514_phase0...; the FKs
 -- to users dropped) and the TPIG capability values (20270312000001). No rows: the suites insert synthetic ones.
 CREATE TABLE public.consent_records (
@@ -81,7 +105,7 @@ CREATE TABLE public.consent_records (
     'ingest_mentions','ingest_communities','tpig_general_agreement','tpig_provider_agreement')));
 GRANT SELECT ON public.consent_records TO service_role;
 SQL
-MIGS="20270217000073 20270217000074 20270315000020 20270315000060 20270315000080 20270316000050 20270316000060"
+MIGS="20270217000073 20270217000074 20270315000010 20270315000020 20270315000060 20270315000080 20270316000050 20270316000060"
 for m in $MIGS; do
   f=$(ls "$ROOT"/supabase/migrations/${m}_*.sql 2>/dev/null | head -1)
   [ -n "$f" ] || fail "migration $m not found"
