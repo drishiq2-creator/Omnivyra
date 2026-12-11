@@ -20,7 +20,7 @@ import type { NextApiRequest, NextApiResponse } from 'next';
 
 import { verifyRpaAuthToken } from '../../../../backend/services/rpaWorker/rpaAuthTokens';
 import { supabase } from '../../../../backend/db/supabaseClient';
-import { checkRpaSessionRow } from '../../../../backend/services/rpaWorker/rpaSessionStore';
+import { checkRpaSessionRow, RPA_SESSION_ANY_PURPOSE } from '../../../../backend/services/rpaWorker/rpaSessionStore';
 
 async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'GET') {
@@ -85,7 +85,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
           encryption_key_id: r.encryption_key_id ?? null,
           provider_account_id: r.provider_account_id ?? null,
         },
-        { organizationId: organization_id, platform, providerAccountId: r.provider_account_id ?? '' },
+        // C1: status only - a session sealed for any purpose counts as connected
+        { organizationId: organization_id, platform, providerAccountId: r.provider_account_id ?? '', purpose: RPA_SESSION_ANY_PURPOSE },
       ),
     }));
     const live = verdicts.filter((v) => v.verdict.status === 'connected');

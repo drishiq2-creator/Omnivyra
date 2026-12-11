@@ -12,6 +12,31 @@ import {
   Role,
 } from '../../../backend/services/rbacService';
 import { createAndSendInvitation } from '../../../backend/services/invitationService';
+import { inviteFailureNotice, PREVIOUS_INVITATION_UNCONFIRMED } from '../../../backend/services/invitationOutcomeMessages';
+import { dispatchEmailJobNow } from '../cron/email-jobs';
+
+/**
+ * #513 G B-1 (2026-12-09): the invite response tells the admin what really happened to the email. Only 'sent' claims
+ * delivery; nothing promises a time; an outcome this request cannot vouch for never asks the admin to try again
+ * (the email may already be on its way, and a second send would be a duplicate).
+ */
+const INVITE_DELIVERY_MESSAGE = {
+  sent: 'Invitation sent',
+  retry_queued: 'Invitation created. The email could not be sent yet and will be retried automatically.',
+  not_sent: 'Invitation created, but the invitation email could not be sent. Use Reinvite to send a new one.',
+  // #513 G B-NB2: not a failed send, so no Reinvite prompt (it would create a redundant invitation).
+  no_longer_pending: 'This invitation is no longer pending: it was accepted or replaced. No email was sent for it.',
+  unconfirmed: 'Invitation created, but we could not confirm the email was sent. Check with the recipient before sending another.',
+} as const;
+
+/** #513 G NB-6: the audit keeps a stable code: the DB error code, or the message's own prefix before any detail. */
+function inviteFailureCode(error: any): string {
+  if (error?.code === '23505') return 'DUPLICATE_ACTIVE_INVITATION';
+  if (typeof error?.code === 'string' && error.code) return `DB_ERROR:${error.code}`;
+  const msg = typeof error?.message === 'string' ? error.message : '';
+  const prefix = msg.split(':')[0].trim();
+  return /^[A-Z][A-Z0-9_]{2,80}$/.test(prefix) ? prefix : 'FAILED_TO_INVITE_USER';
+}
 import { withIdempotency } from '../../../backend/middleware/withIdempotency';
 import { logger } from '../../../backend/services/logger';
 import { isNonWorkEmailDomain } from '../../../backend/services/domainEligibilityService';
@@ -218,13 +243,26 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         return res.status(500).json({ error: 'FAILED_TO_ASSIGN_ROLE', details: upsertError });
       }
 
+      // A new invitation REPLACES a still-pending one for the same email: the
+      // Reinvite button posts here too, and without this the insert hit
+      // invitations_active_unique (23505) whenever the first invite was pending.
       const invitation = await createAndSendInvitation({
         email: normalizedEmail,
         companyId,
         role: desiredRole,
         invitedBy: access.userId,
         idempotencyKey: String(req.headers['idempotency-key'] ?? ''),
+        supersedeActive: true,
       });
+
+      // Send now rather than at the next email-jobs cron tick (up to 10 min). #513 G B-1: the answer says what
+      // really happened. A replayed request (same idempotency key) already had its job; this request cannot vouch for
+      // that job's fate, so it is unconfirmed, never "queued".
+      const dispatched = invitation.emailJobReplayed || !invitation.emailJobId
+        ? 'unconfirmed'
+        : await dispatchEmailJobNow(invitation.emailJobId);
+      const delivery: keyof typeof INVITE_DELIVERY_MESSAGE =
+        dispatched in INVITE_DELIVERY_MESSAGE ? (dispatched as keyof typeof INVITE_DELIVERY_MESSAGE) : 'unconfirmed';
 
       await insertAuditLog({
         actorUserId: access.userId,
@@ -234,15 +272,49 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         metadata: { invitationId: invitation.id },
       });
 
-      return res.status(201).json({ success: true, invitationId: invitation.id });
+      return res.status(201).json({
+        success: true,
+        invitationId: invitation.id,
+        delivery,
+        message: INVITE_DELIVERY_MESSAGE[delivery],
+      });
     } catch (error: any) {
+      const code = inviteFailureCode(error);
+      // #513 CI: what happened to the earlier invitation this re-invite had revoked (invitationService).
+      const previousInvitation: string | null = typeof error?.previousInvitation === 'string' ? error.previousInvitation : null;
       await insertAuditLog({
         actorUserId: access.userId,
         action: 'INVITE_FAILED',
         companyId,
-        metadata: { error: error?.message || 'FAILED_TO_INVITE_USER' },
+        // #513 G NB-6: a code, never the raw database text (constraint names, row values).
+        metadata: { error: code, ...(previousInvitation ? { previous_invitation: previousInvitation } : {}) },
       });
-      return res.status(400).json({ error: error?.message || 'FAILED_TO_INVITE_USER' });
+      const previousField = previousInvitation ? { previousInvitation } : {};
+      // 23505 here = another invitation for this email was created at the same
+      // moment (a double click). Never echo the raw constraint text.
+      if (error?.code === '23505') {
+        return res.status(409).json({
+          error: 'An invitation for this email was just sent. Refresh the list before sending another.',
+          ...previousField,
+        });
+      }
+      // #513 CI / G2 N3: an outcome that could not be confirmed is never "not created / Nothing was sent": a replayed
+      // request (the first may have sent its email) or an insert whose answer was lost (it may exist).
+      if (code === 'INVITATION_REPLAY_UNCONFIRMED' || code === 'INVITATION_CREATE_UNCONFIRMED') {
+        return res.status(code === 'INVITATION_CREATE_UNCONFIRMED' ? 500 : 400).json({
+          error: inviteFailureNotice(code, previousInvitation),
+          code,
+          ...previousField,
+        });
+      }
+      // #513 G B-NB1: a fixed message and a stable code, never the raw error text (it can carry database detail).
+      return res.status(400).json({
+        error: previousInvitation === 'unconfirmed'
+          ? `The invitation could not be created. Nothing was sent. ${PREVIOUS_INVITATION_UNCONFIRMED}`
+          : 'The invitation could not be created. Nothing was sent.',
+        code,
+        ...previousField,
+      });
     }
   }
 

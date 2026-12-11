@@ -54,7 +54,9 @@ async function env(decide = async () => decision()) {
   const store = { table: db.table, now: () => NOW };
   await bindSalesNavMember({ organizationId: ORG, initiatedBy: 'u' }, 'extension', M1, store);
   await bindSalesNavMember({ organizationId: ORG_B, initiatedBy: 'u2' }, 'extension', MB, store);
-  return { db, deps: { ...store, decideAgreement: decide } as any };
+  // SN B1: attestSeat refuses unapproved wording; these cases run with the wording treated as approved (TEST ONLY;
+  // the refusal itself is salesNavApprovalStatusChecks.test.ts)
+  return { db, deps: { ...store, decideAgreement: decide, attestationTextStatus: 'approved' } as any };
 }
 const ATTEST = (over: Record<string, unknown> = {}) => ({
   organizationId: ORG, memberId: M1, evidenceRef: 'CA-SEAT-1', consentTextVersion: SALESNAV_SEAT_ATTESTATION_TEXT_VERSION, consentTextHash: TEXT_HASH, ...over,
@@ -328,6 +330,7 @@ async function routeEnv(role: 'SUPER_ADMIN' | 'COMPANY_ADMIN' | 'CONTENT_CREATOR
     userCompanyRole: async () => ({ role: role as never, userId: role ? (role === 'SUPER_ADMIN' ? SUPER_ID : org === ORG ? ADMIN_ID : ADMIN_B_ID) : null }),
     decideAgreement: decide as never,
     rateLimit: async () => true,
+    attestationTextStatus: 'approved',                                // SN B1: TEST ONLY (see env above)
   };
   return { ...e, deps };
 }

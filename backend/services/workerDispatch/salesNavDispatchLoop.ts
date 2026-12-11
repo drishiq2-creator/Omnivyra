@@ -34,6 +34,7 @@ import {
 import { publishWorkerAvailability, SALESNAV_WORKER_HEARTBEAT_MS, type HeartbeatWriter, type WorkerAvailabilitySnapshot } from './workerRuntimeAvailability';
 import type { WorkerIdentity } from './workerIdentity';
 import { evaluatePlaywrightProviderEvidence } from '../sessionAvailability/providerAuthEvidence';
+import { memberCooldown as readMemberCooldown, type MemberCooldown } from '../salesNav/memberCooldown';
 
 // -- tunables (bounded; out-of-range env falls back to the default) ------------------------------------------------
 
@@ -172,6 +173,11 @@ export interface SalesNavDispatcherDeps {
   readonly entitlement?: EntitlementPort;
   readonly sessions: TenantSessionEligibility;
   readonly readerSession?: ReaderSessionPort;
+  /**
+   * C3: the member-wide cool-down after a site rate limit / checkpoint (salesNav/memberCooldown). Default: read from
+   * the run registry through `table`. Cooling -> released until it ends; unreadable -> a transient release.
+   */
+  readonly memberCooldown?: (memberId: string) => Promise<MemberCooldown | 'unreadable'>;
   /** Per-org brake (rpa_queue_state): BLOCKED orgs are skipped this tick. Default: no brake. */
   readonly orgBlocked?: (organizationId: string) => Promise<boolean>;
   readonly table: (name: string) => any;
@@ -253,6 +259,19 @@ export function createSalesNavDispatcher(deps: SalesNavDispatcherDeps) {
     if (ent.decision === 'quota_exceeded') {
       setBackoff(c.id, streakOf(c.id), QUOTA_BACKOFF_MS);
       return { kind: 'release', reason: 'entitlement_quota_exceeded' };
+    }
+
+    // C3: the LinkedIn member is cooling down after a rate limit / checkpoint (any company, any transport): released
+    // until it ends - before any session read, browser launch or reservation. Unreadable fails closed (transient).
+    let cool: MemberCooldown | 'unreadable';
+    try {
+      cool = await (deps.memberCooldown ?? ((m: string) => readMemberCooldown(m, { table: deps.table, now, organizationId: c.organization_id })))(c.member_id);
+    } catch { cool = 'unreadable'; }
+    if (!cool || cool === 'unreadable') return transient(c.id, 'member_cooldown_unreadable');
+    if (cool.cooling === true) {
+      const wait = Math.max(BACKOFF_BASE_MS, Date.parse(cool.until) - now().getTime());
+      setBackoff(c.id, streakOf(c.id), Number.isFinite(wait) ? wait : BACKOFF_MAX_MS);
+      return { kind: 'release', reason: `member_cooldown:${cool.cause}` };
     }
 
     let s: Awaited<ReturnType<TenantSessionEligibility['forMember']>>;

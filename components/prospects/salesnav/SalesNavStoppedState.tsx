@@ -37,12 +37,12 @@ export default function SalesNavStoppedState({ importEnabled = isProspectImportU
       </section>
 
       <section className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm" data-testid="salesnav-import-path">
-        <h2 className="text-base font-semibold text-gray-900">Bring your own prospect data</h2>
+        <h2 className="text-base font-semibold text-gray-900">Bring your own target data</h2>
         <p className="mt-2 text-sm text-gray-700">
-          If your organisation already holds prospect data, for example contacts exported from your CRM or a
+          If your organisation already holds target data, for example contacts exported from your CRM or a
           spreadsheet your team maintains, you can import it as a CSV file. You choose what each column means and
           see a preview before anything is created. Re-importing a row with the same reference (or, without one, the
-          same email and phone) updates that prospect instead of adding it again, and possible duplicate people are
+          same email and phone) updates that target instead of adding it again, and possible duplicate people are
           flagged for your review rather than merged.
         </p>
         <p className="mt-2 text-sm text-gray-700">
@@ -53,7 +53,7 @@ export default function SalesNavStoppedState({ importEnabled = isProspectImportU
             href="/prospects/import"
             className="mt-4 inline-block rounded-lg bg-purple-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-purple-700"
           >
-            Import prospects from a file
+            Import targets from a file
           </Link>
         ) : (
           <p className="mt-4 rounded-lg bg-gray-50 px-4 py-3 text-sm text-gray-600" data-testid="salesnav-import-off">

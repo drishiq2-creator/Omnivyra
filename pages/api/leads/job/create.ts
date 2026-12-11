@@ -8,6 +8,7 @@ import {
   buildLeadJobIdempotencyKey,
 } from '../../../../backend/queue/leadQueueHardening';
 import { recordLeadQueueEnqueue } from '../../../../backend/queue/leadQueueObservability';
+import { isListeningPlatformImplemented, LISTENING_CONNECTOR_NOT_IMPLEMENTED } from '../../../../backend/services/postDiscoveryConnectors';
 import { safeEnqueue } from '../../../../backend/middleware/queueBackpressure';
 
 async function handler(req: NextApiRequest, res: NextApiResponse) {
@@ -65,6 +66,16 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     }
     if (regionListTrimmed.length === 0) {
       return res.status(400).json({ error: 'At least one region is required' });
+    }
+    // PL-212 NB-2 (NB-e: after the request-shape checks): refuse BEFORE any insert or queueing when a requested platform has no implemented listening
+    // connector. The job would only end FAILED (LISTENING_CONNECTOR_NOT_IMPLEMENTED); no row, no queue, a typed 4xx.
+    const notImplemented = platformList.filter((p: string) => !isListeningPlatformImplemented(p));
+    if (notImplemented.length > 0) {
+      return res.status(422).json({
+        error: `Lead listening is not available for: ${notImplemented.join(', ')}.`,
+        code: LISTENING_CONNECTOR_NOT_IMPLEMENTED,
+        platforms: notImplemented,
+      });
     }
 
     const keywordList = Array.isArray(keywords)

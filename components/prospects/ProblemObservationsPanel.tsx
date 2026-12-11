@@ -122,7 +122,7 @@ export function messageForObservations(status: number, body: Record<string, unkn
   const code = typeof body?.error === 'string' ? body.error : null;
   if (status === 401) return 'Your session has expired. Sign in again to read recorded statements.';
   if (status === 403) return 'You do not have permission to read recorded statements for this workspace.';
-  if (status === 404) return 'This prospect is not available in this workspace.';
+  if (status === 404) return 'This target is not available in this workspace.';
   if (status === 503) {
     return code === 'problem_observations_unavailable'
       ? 'Recorded statements could not be read. They have not been altered — only unread. Retry in a moment.'
@@ -360,7 +360,7 @@ const ProblemObservationsPanel: React.FC<ProblemObservationsPanelProps> = ({ com
       <div>
         <h2 className="text-sm font-semibold text-gray-900">Observed problems</h2>
         <p className="mt-0.5 text-xs text-gray-500">
-          Problems this prospect has been recorded as stating, newest first. Every statement is kept;
+          Problems this target has been recorded as stating, newest first. Every statement is kept;
           none supersedes another.
         </p>
       </div>
@@ -444,7 +444,7 @@ const ProblemObservationsPanel: React.FC<ProblemObservationsPanelProps> = ({ com
         {capture}
         <p data-testid="problems-empty" className="rounded-lg bg-gray-50 p-3 text-xs text-gray-600">
           No problem statements have been recorded for this {subjectType}. That is an absence of
-          records, not a finding about the prospect.
+          records, not a finding about the target.
         </p>
       </section>
     );
@@ -473,7 +473,7 @@ const ProblemObservationsPanel: React.FC<ProblemObservationsPanelProps> = ({ com
                 <dd className="inline">{o.originKind === 'human' ? 'a person in this workspace' : 'a provider record'}</dd>
               </div>
               {/* The two clocks are labelled apart. Our recording time is never
-                  presented as when the prospect spoke. */}
+                  presented as when the target spoke. */}
               <div>
                 <dt className="inline text-gray-500">Stated (per source): </dt>
                 <dd className="inline" data-testid={`problem-observed-${o.id}`}>{when(o.observedAt)}</dd>

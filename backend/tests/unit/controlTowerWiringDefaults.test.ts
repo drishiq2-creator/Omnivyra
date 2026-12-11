@@ -125,8 +125,8 @@ describe('the default sessions port is THE rpa_sessions implementation', () => {
     const out = await evaluateEngineEligibility(ctx, M1, GATES, { ...w.deps, store, rpaLoginDisabled: false, worker: { available: async () => true } });
     expect(out.detail).toBe('extension:tenant_flag_off:x,playwright:session_unreadable');
   });
-  it('the production instance answers login_disabled before any read while owner decision #17 holds', async () => {
-    expect(await RPA_TENANT_SESSION_ELIGIBILITY.forMember({ organizationId: ORG, memberId: M1 })).toEqual({ eligible: false, reason: 'login_disabled', detail: 'rpa_login_disabled' });
+  it('C11: the production instance no longer answers login_disabled; it still refuses without a run user, before any read', async () => {
+    expect(await RPA_TENANT_SESSION_ELIGIBILITY.forMember({ organizationId: ORG, memberId: M1 })).toEqual({ eligible: false, reason: 'no_session', detail: 'user_missing' });
   });
 });
 
@@ -200,9 +200,21 @@ describe('controlTowerEngineDeps: the production ports', () => {
     expect(d.executionMode).toBeUndefined();
     expect(typeof d.entitlement?.decide).toBe('function');
   });
-  it('the Playwright engine is NOT eligible in production defaults (owner #17: login disabled before anything is read)', async () => {
+  it('the Playwright engine is NOT eligible in production defaults (C11: no live worker heartbeat is readable here - never eligible)', async () => {
     const d = controlTowerEngineDeps();
     expect(await d.availability!.rpa!.eligibilityFor({ organizationId: ORG, memberId: M1, userId: USER, mode: 'unattended' }))
-      .toEqual({ eligible: false, reason: 'rpa_login_disabled' });
+      .toMatchObject({ eligible: false });
+  });
+});
+
+describe('G-FLOW N-11: with the login block lifted, Playwright is gated by the worker - pinned exactly', () => {
+  it('no fresh worker heartbeat -> worker_unavailable even with an eligible session; CONTROL: a live worker -> eligible', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { controlTowerAvailability } = require('../../services/automationControlPlane/controlTowerWiring');
+    const sessions = { forMember: async () => ({ eligible: true as const, sessionRef: 'rpa_sessions:linkedin:m' }) };
+    const read = (available: boolean) => controlTowerAvailability({ worker: { available: async () => available }, sessions }).rpa!
+      .eligibilityFor({ organizationId: ORG, memberId: M1, userId: USER, mode: 'unattended' });
+    expect(await read(false)).toEqual({ eligible: false, reason: 'worker_unavailable' });
+    expect(await read(true)).toEqual({ eligible: true });
   });
 });

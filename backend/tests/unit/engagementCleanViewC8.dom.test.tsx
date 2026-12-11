@@ -118,7 +118,8 @@ describe('C8: the clean /engagement view', () => {
     }
     fireEvent.click(screen.getByRole('button', { name: 'Refresh' }));
     expect(handleRefresh).toHaveBeenCalled();
-    expect(screen.getByRole('heading', { name: 'Engagement' })).toBeInTheDocument();
+    // NAV-ENGAGEMENT-001 (owner 2026-12-08): the inbox is "Engage".
+    expect(screen.getByRole('heading', { name: 'Engage' })).toBeInTheDocument();
   });
 
   it('chips: All + connected inbox platforms (no Pinterest: no inbox), with Messages / Reactions counts', () => {

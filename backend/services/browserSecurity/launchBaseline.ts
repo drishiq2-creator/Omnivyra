@@ -152,6 +152,8 @@ export function isAllowedAdsTransparencyNavigation(url: unknown): boolean {
 /** Every launch purpose in the candidate (BROWSER-SECURITY-BASELINE.md section 2). An unknown purpose is refused. */
 export const BROWSER_LAUNCH_PROFILES: Readonly<Record<string, BrowserLaunchProfile>> = Object.freeze({
   'salesnav-reader': { purpose: 'salesnav-reader', networkClass: 'third_party_content', allowHost: (h: string) => isAllowedSubresourceHost('salesnav_read', h), owner: 'Agent E (browserSecurity)' },
+  // C5: the server-browser SIGN-IN (remoteLoginSession.ts): the linkedin_login allow-list (incl. the UNVERIFIED challenge hosts)
+  'salesnav-login': { purpose: 'salesnav-login', networkClass: 'third_party_content', allowHost: (h: string) => isAllowedSubresourceHost('linkedin_login', h), owner: 'C5 (browserSecurity/remoteLoginSession.ts)' },
   'rpa-script': { purpose: 'rpa-script', networkClass: 'third_party_content', allowHost: (h: string) => isAllowedSubresourceHost('rpa_linkedin_action', h), owner: 'virality-38 (rpaPlaywrightRunner.ts)' },
   'ads-acquisition': { purpose: 'ads-acquisition', networkClass: 'third_party_content', allowHost: isAllowedAdsTransparencyHost, owner: 'virality-38 (adsAcquisitionRunner.ts)' },
   // No allow-list exists for reddit (no identity probe, no target list): refused until one is designed (BROWSER-NAV-2/3).

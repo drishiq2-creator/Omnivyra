@@ -212,6 +212,8 @@ function makeBrowserApi(rt, opts) {
     mode: raw ? 'raw' : 'launcher',
     async open() {
       if (!raw) return rt.launcher.launchBrowser({ purpose: 'soak', playwright: rt.pw, proxy: DEAD_PROXY, timeoutMs: 30_000 });
+      // BROWSER-ROOT-1: the sandbox decision reads the async namespace probe's answer; run it before building options.
+      if (rt.launcher && typeof rt.launcher.prepareBrowserSandbox === 'function') await rt.launcher.prepareBrowserSandbox();
       const base = rt.launcher
         ? rt.launcher.buildLaunchOptions(`raw-${process.pid}-${Date.now()}`, { proxy: DEAD_PROXY, timeoutMs: 30_000 })
         : { headless: true, chromiumSandbox: false, timeout: 30_000, handleSIGINT: false, handleSIGTERM: false, handleSIGHUP: false,

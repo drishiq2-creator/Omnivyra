@@ -48,8 +48,8 @@ export const ALLOWLIST: Entry[] = [
 /** Call sites still to move onto the ledger (G's 15; design §10 ownership). */
 export const PENDING_MIGRATION: Pending[] = [
   // publishing (YT-01 owns the adapter files)
-  { file: 'backend/adapters/youtubeAdapter.ts', contains: 'upload/youtube/v3/videos', count: 1, why: 'resumable upload initiate (:249); the upload PUT (:273) uses the returned uploadUrl', owner: 'YT-01', movesIn: 'YouTube publishing call-site package' },
-  { file: 'backend/adapters/youtubeAdapter.ts', contains: 'https://www.googleapis.com/youtube/v3/videos', count: 2, why: 'videos.update metadata (:304) and post-publish update (:448)', owner: 'YT-01', movesIn: 'YouTube publishing call-site package' },
+  { file: 'backend/adapters/youtubeAdapter.ts', contains: 'upload/youtube/v3/videos', count: 1, why: 'resumable upload initiate (:569); the chunk PUTs (:457 :466) use the returned uploadUrl', owner: 'YT-01', movesIn: 'YouTube publishing call-site package' },
+  // (YT-3, 65252bf3e on main: both videos.update calls were removed; their entry left with them.)
   { file: 'backend/adapters/youtubeThumbnail.ts', contains: 'upload/youtube/v3/thumbnails/set', count: 1, why: 'thumbnails.set (:59)', owner: 'YT-01', movesIn: 'YouTube publishing call-site package' },
   { file: 'backend/services/socialPlatformPublisher.ts', contains: 'youtube/v3/videos?part=snippet,status', count: 1, why: 'legacy publisher videos.insert (:154)', owner: 'SOCIAL-3E', movesIn: 'YouTube publishing call-site package' },
   // polling / engagement (YT-01 owns the adapter + connector)
@@ -78,13 +78,15 @@ export const SPLIT_ALLOWLIST: Entry[] = [];
 /** Every unmetered CALL (G's 15), pinned by its call text, including calls whose URL is a constant elsewhere. */
 export const CALL_SITE_PINS: Array<{ file: string; contains: string; owner: Owner }> = [
   { file: 'backend/adapters/youtubeAdapter.ts', contains: 'const initiateResponse = await axios.post(', owner: 'YT-01' },
-  { file: 'backend/adapters/youtubeAdapter.ts', contains: 'const uploadResponse = await axios.put(uploadUrl, buffer', owner: 'YT-01' },
-  { file: 'backend/adapters/youtubeAdapter.ts', contains: 'const response = await axios.put(apiUrl, {', owner: 'YT-01' },
-  { file: 'backend/adapters/youtubeAdapter.ts', contains: 'await axios.put(updateUrl, {', owner: 'YT-01' },
+  // YT-1 chunked upload: the status query and the chunk send are two PUTs to the session URL (YT-3 removed the two
+  // videos.update PUTs).
+  { file: 'backend/adapters/youtubeAdapter.ts', contains: '? await axios.put(uploadUrl, Buffer.alloc(0), {', owner: 'YT-01' },
+  { file: 'backend/adapters/youtubeAdapter.ts', contains: ': await axios.put(uploadUrl, data.subarray(confirmed - start), {', owner: 'YT-01' },
   { file: 'backend/adapters/youtubeThumbnail.ts', contains: 'const resp = await axios.post(', owner: 'YT-01' },
   { file: 'backend/services/socialPlatformPublisher.ts', contains: 'youtube/v3/videos?part=snippet,status', owner: 'SOCIAL-3E' },
   // N-b: pinned on the YOUTUBE_API use itself (a generic fetch line could stay while the call moved).
-  { file: 'backend/services/platformAdapters/youtubeAdapter.ts', contains: '`${YOUTUBE_API}/commentThreads?part=snippet,replies', owner: 'YT-01' },
+  // The commentThreads read goes through youTubeGet, which builds `${YOUTUBE_API}/${path}` (its fetch is pinned below).
+  { file: 'backend/services/platformAdapters/youtubeAdapter.ts', contains: "await youTubeGet('commentThreads',", owner: 'YT-01' },
   { file: 'backend/services/platformAdapters/youtubeAdapter.ts', contains: '`${YOUTUBE_API}/comments?part=snippet`', owner: 'YT-01' },
   { file: 'backend/services/platformAdapters/youtubeAdapter.ts', contains: 'const response = await fetch(u.toString(), {', owner: 'YT-01' },
   { file: 'backend/services/platformAdapters/youtubeAdapter.ts', contains: '`${YOUTUBE_API}/channels`', owner: 'YT-01' },
@@ -201,7 +203,9 @@ describe('WP-YT-LEDGER S1: no YouTube Data API call outside the ledger (static)'
   it('every pending call-site pin still exists (a migrated call must leave this list)', () => {
     const stale = CALL_SITE_PINS.filter((p) => !read(p.file).includes(p.contains)).map((p) => `${p.file}: "${p.contains}"`);
     expect(stale).toEqual([]);
-    expect(CALL_SITE_PINS).toHaveLength(17); // G's 15 call sites; :13-14 and :86-87 are one call each, the upload is initiate + PUT
+    // 17 at c49a8bc16 (G's 15 call sites; :13-14 and :86-87 are one call each, the upload was initiate + PUT).
+    // YT-01 on main: -2 videos.update PUTs (YT-3), +1 because the upload PUT became status-query + chunk PUTs: 16.
+    expect(CALL_SITE_PINS).toHaveLength(16);
   });
 
   it('every pending entry names an owner and the package it moves in', () => {

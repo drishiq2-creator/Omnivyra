@@ -36,6 +36,7 @@ import { useCompanyContext } from '@/components/CompanyContext';
 import { apiFetch } from '@/lib/apiFetch';
 import ImportReviewPanel from '@/components/prospects/ImportReviewPanel';
 import ApolloEnrichBar from '@/components/prospects/ApolloEnrichBar';
+import LeadsViewToggle from '@/components/lead-intelligence/LeadsViewToggle';
 
 /** Mirrors `ProspectListRow` from backend/apiHandlers/prospects/prospectIntelligenceRead.ts. */
 interface ProspectListRow {
@@ -121,23 +122,28 @@ export default function ProspectListPage() {
 
   return (
     <>
-      <Head><title>Prospects | Omnivyra</title></Head>
+      <Head><title>Targets | Omnivyra</title></Head>
       <main className="min-h-screen bg-gray-50 px-4 py-8 sm:px-6 lg:px-8">
         <div className="mx-auto max-w-5xl space-y-6">
           <header className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm">
-            <p className="text-xs font-semibold uppercase tracking-[0.18em] text-purple-600">Prospects</p>
-            <h1 className="mt-2 text-2xl font-bold text-gray-900">Every prospect this company has</h1>
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <p className="text-xs font-semibold uppercase tracking-[0.18em] text-purple-600">Targets</p>
+                <h1 className="mt-2 text-2xl font-bold text-gray-900">Every target this company has</h1>
+              </div>
+              <LeadsViewToggle active="targets" />
+            </div>
             {filter && (filter.source || filter.run) && (
               <p className="mt-2 text-sm text-gray-700" data-testid="prospects-filter">
                 {filter.run
-                  ? `Showing prospects imported by Sales Navigator run ${filter.run.slice(0, 8)}…`
-                  : `Showing prospects from source ${filter.source}`}
+                  ? `Showing targets imported by Sales Navigator run ${filter.run.slice(0, 8)}…`
+                  : `Showing targets from source ${filter.source}`}
                 {filter.run && filter.source ? ` (source ${filter.source})` : ''}.{' '}
-                <Link href="/prospects" className="font-medium text-purple-600 hover:underline">Show all prospects</Link>
+                <Link href="/prospects" className="font-medium text-purple-600 hover:underline">Show all targets</Link>
                 {/* G review Q4: the run filter covers at most 1000 people - said, never silent */}
                 {(data as { truncated?: boolean } | undefined)?.truncated === true && (
                   <span className="block text-amber-800" data-testid="prospects-filter-truncated">
-                    Showing the first 1000 prospects from this run.
+                    Showing the first 1000 targets from this run.
                   </span>
                 )}
               </p>
@@ -146,9 +152,6 @@ export default function ProspectListPage() {
               The canonical pursuit record, newest first. Open one to see the identity, account, engagement,
               scoring and outreach readiness the platform can evidence for it.
             </p>
-            <Link href="/lead-intelligence" className="mt-3 inline-block text-xs font-medium text-purple-600 hover:underline">
-              ← Lead Intelligence workspace
-            </Link>
             {/* Round 30 / P0-3: the import route is reachable when the company already has prospects too, not only
                 from the empty state. Same switch as the empty-state link and the page itself. */}
             {importLinksVisible ? (
@@ -157,7 +160,7 @@ export default function ProspectListPage() {
                 className="ml-4 mt-3 inline-block text-xs font-medium text-purple-600 hover:underline"
                 data-testid="prospects-import-link"
               >
-                Import prospects from a file →
+                Import targets from a file →
               </Link>
             ) : null}
             {/* Release UI acceptance: /prospects/salesnav had no link anywhere in the app. Same build switch as the page
@@ -178,30 +181,30 @@ export default function ProspectListPage() {
 
           <section className="rounded-2xl border border-gray-200 bg-white p-5 shadow-sm">
             {!selectedCompanyId ? (
-              <p className="text-sm text-gray-500">Select a company to view its prospects.</p>
+              <p className="text-sm text-gray-500">Select a company to view its targets.</p>
             ) : isLoading ? (
-              <p className="text-sm text-gray-500">Loading prospects…</p>
+              <p className="text-sm text-gray-500">Loading targets…</p>
             ) : error || malformed ? (
               <p className="text-sm text-rose-600">
-                Prospects are unavailable. Nothing has been altered — only unread.
+                Targets are unavailable. Nothing has been altered — only unread.
               </p>
             ) : !rows ? (
-              <p className="text-sm text-gray-500">No prospects found in this company.</p>
+              <p className="text-sm text-gray-500">No targets found in this company.</p>
             ) : rows.length === 0 ? (
               <div className="py-8 text-center">
-                <p className="text-sm font-medium text-gray-900">No prospects yet</p>
+                <p className="text-sm font-medium text-gray-900">No targets yet</p>
                 <p className="mt-1 text-sm text-gray-500">
-                  Prospects appear here once a lead source has been ingested for this company.
+                  Targets appear here once a lead source has been ingested for this company.
                 </p>
                 {/* PI-LDB — the empty state now names an action the operator
-                    can take. Describing where prospects come from without
+                    can take. Describing where targets come from without
                     saying how to add any left this screen a dead end. */}
                 {importLinksVisible ? (
                   <Link
                     href="/prospects/import"
                     className="mt-4 inline-block rounded-lg bg-purple-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-purple-700"
                   >
-                    Import prospects from a file
+                    Import targets from a file
                   </Link>
                 ) : null}
               </div>
@@ -215,7 +218,7 @@ export default function ProspectListPage() {
                     <thead>
                       <tr className="border-b border-gray-200 text-xs uppercase tracking-wide text-gray-500">
                         <th scope="col" className="py-2 pr-2 font-medium"><span className="sr-only">Select</span></th>
-                        <th scope="col" className="py-2 pr-4 font-medium">Prospect</th>
+                        <th scope="col" className="py-2 pr-4 font-medium">Target</th>
                         <th scope="col" className="py-2 pr-4 font-medium">Source</th>
                         <th scope="col" className="py-2 pr-4 font-medium">Created</th>
                         <th scope="col" className="py-2 pr-4 font-medium">Qualification</th>
@@ -252,7 +255,7 @@ export default function ProspectListPage() {
                   </table>
                 </div>
                 <p className="mt-4 text-xs text-gray-500">
-                  Showing {data?.page?.returned ?? rows.length} prospect{rows.length === 1 ? '' : 's'}.
+                  Showing {data?.page?.returned ?? rows.length} target{rows.length === 1 ? '' : 's'}.
                 </p>
               </>
             )}

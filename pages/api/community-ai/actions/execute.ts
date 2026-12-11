@@ -19,6 +19,9 @@ import {
 } from '../../../../backend/services/communityAiActionLease';
 import { getPlaybookById } from '../../../../backend/services/playbooks/playbookService';
 import {
+  LINKEDIN_ENGAGEMENT_RPA_NOT_ACTIVATED, linkedinEngagementRpaRefused,
+} from '../../../../backend/services/rpaWorker/linkedinEngagementRpa';
+import {
   checkCommunityActionContactGovernance,
   contactGateAuditPayload,
 } from '../../../../backend/services/communityAiContactGovernanceGate';
@@ -233,6 +236,11 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     return res.status(400).json({ error: 'EXECUTION_MODE_INVALID', allowed: EXECUTION_MODES });
   }
   const executionMode: KnownExecutionMode = requestedMode.kind === 'known' ? requestedMode.mode : 'manual';
+  // C1 (E-7): server-side browser automation of LinkedIn engagement actions is not activated. Refused here, before
+  // any state change (no transition, no approval marker, no executor call). Other modes and platforms are unchanged.
+  if (executionMode === 'rpa' && linkedinEngagementRpaRefused(action.platform)) {
+    return res.status(403).json({ error: LINKEDIN_ENGAGEMENT_RPA_NOT_ACTIVATED });
+  }
 
   const finalText = (body.final_text ?? action.suggested_text ?? '').toString();
   if (action.action_type === 'reply' && finalText.trim().length === 0) {

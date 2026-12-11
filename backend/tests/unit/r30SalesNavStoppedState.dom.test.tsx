@@ -104,13 +104,13 @@ describe('SalesNavStoppedState copy', () => {
   });
   it('links to the import wizard when the import page is enabled', () => {
     render(<SalesNavStoppedState importEnabled />);
-    expect(screen.getByRole('link', { name: 'Import prospects from a file' })).toHaveAttribute('href', '/prospects/import');
+    expect(screen.getByRole('link', { name: 'Import targets from a file' })).toHaveAttribute('href', '/prospects/import');
     expect(screen.queryByTestId('salesnav-import-off')).toBeNull();
   });
 
   it('says import is not switched on (and links nowhere) when the import page is off', () => {
     render(<SalesNavStoppedState importEnabled={false} />);
-    expect(screen.queryByRole('link', { name: 'Import prospects from a file' })).toBeNull();
+    expect(screen.queryByRole('link', { name: 'Import targets from a file' })).toBeNull();
     expect(screen.getByTestId('salesnav-import-off')).toHaveTextContent('not switched on');
   });
 
@@ -119,7 +119,7 @@ describe('SalesNavStoppedState copy', () => {
     delete process.env.NEXT_PUBLIC_PROSPECT_IMPORT_ENABLED;
     try {
       render(<SalesNavStoppedState />);
-      expect(screen.queryByRole('link', { name: 'Import prospects from a file' })).toBeNull();
+      expect(screen.queryByRole('link', { name: 'Import targets from a file' })).toBeNull();
     } finally {
       if (saved !== undefined) process.env.NEXT_PUBLIC_PROSPECT_IMPORT_ENABLED = saved;
     }
