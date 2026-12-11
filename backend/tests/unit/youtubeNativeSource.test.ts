@@ -3,7 +3,8 @@
  * (platformAdapters/youtubeAdapter.ts), against the frozen contract (nativeSources/types.ts, c71f67497).
  *
  * MOCKED: provider reads go through the injected YouTubeRead seam, or (for the source wrapper and the default seam) a
- * stubbed global fetch. No network, no token, no DB.
+ * stubbed global fetch. No network, no token, no DB. Since 5b-pre the default seam is METERED: the shared Redis client
+ * is a stub that admits every debit (the meter itself is pinned in youtubeNativeMeter*.test.ts).
  *
  * Pinned:
  *   - each read is one of 4 list resources at 1 quota unit per page, in step with the ledger's youtubeUnitsFor;
@@ -17,6 +18,10 @@
  *     'provider'), a ledger refusal passes through, no answer => provider status 0 'no_response';
  *   - normalise: own channel => 'outgoing', counts YouTube did not send => null; the contract conformance helpers.
  */
+jest.mock('../../queue/bullmqClient', () => ({
+  getSharedRedisClient: () => ({ eval: async () => 1, set: async () => 'OK' }),
+}));
+
 import {
   listYouTubeRecentUploads,
   listYouTubeVideoComments,
@@ -101,7 +106,7 @@ describe('read seam and quota cost', () => {
       await listYouTubeRecentUploads(ACCT, 'tok', { since: SINCE, pageCap: 2, read: s.read });
       await listYouTubeVideoComments(ACCT, 'tok', POST, { since: SINCE, pageCap: 2, read: s.read });
       await listYouTubeChannelComments(ACCT, 'tok', { since: SINCE, pageCap: 2, read: s.read });
-      await fetchYouTubeCommentReplies('tok', { parentId: 'c1', videoId: 'vid-1', since: SINCE, pageCap: 2, read: s.read });
+      await fetchYouTubeCommentReplies('co-1', 'tok', { parentId: 'c1', videoId: 'vid-1', since: SINCE, pageCap: 2, read: s.read });
       expect(s.calls.map((c) => c.resource)).toEqual(['channels', 'playlistItems', 'commentThreads', 'commentThreads', 'comments']);
       expect(s.calls.every((c) => c.resource in YOUTUBE_NATIVE_READ_UNITS)).toBe(true);
       expect(global.fetch).not.toHaveBeenCalled();
@@ -119,7 +124,7 @@ describe('read seam and quota cost', () => {
       return { ok: false, status: 403, text: async () => body, json: async () => JSON.parse(body) };
     });
     try {
-      const err = await fetchYouTubeCommentReplies('tok', { parentId: 'c1', videoId: 'vid-1', since: null, pageCap: 1 }).catch((e) => e);
+      const err = await fetchYouTubeCommentReplies('co-1', 'tok', { parentId: 'c1', videoId: 'vid-1', since: null, pageCap: 1 }).catch((e) => e);
       expect(seen).toHaveLength(1);                     // scenario exists: one (stubbed) request
       const url = new URL(seen[0].url);
       expect(`${url.host}${url.pathname}`).toBe('www.googleapis.com/youtube/v3/comments');
@@ -401,7 +406,7 @@ describe('fetchYouTubeCommentReplies (the reply sweep read)', () => {
       { items: [comment('c1.r1', '2026-12-03T00:00:00Z', { parentId: 'c1' })], nextPageToken: 'r2' },
       { items: [comment('c1.r2', '2026-12-03T01:00:00Z', { parentId: 'c1', videoId: undefined })] },
     ] });
-    const r = await fetchYouTubeCommentReplies('tok', { parentId: 'c1', videoId: 'vid-1', since: null, pageCap: 5, read: s.read });
+    const r = await fetchYouTubeCommentReplies('co-1', 'tok', { parentId: 'c1', videoId: 'vid-1', since: null, pageCap: 5, read: s.read });
     expect(s.calls.map((c) => c.params)).toEqual([
       { part: 'snippet', parentId: 'c1', maxResults: '100', textFormat: 'plainText' },
       { part: 'snippet', parentId: 'c1', maxResults: '100', textFormat: 'plainText', pageToken: 'r2' },
@@ -419,17 +424,17 @@ describe('fetchYouTubeCommentReplies (the reply sweep read)', () => {
       { items: [comment('c1.r1', '2026-11-01T00:00:00Z', { parentId: 'c1' })], nextPageToken: 'r2' },
       { items: [comment('c1.r2', '2026-12-03T00:00:00Z', { parentId: 'c1' })] },
     ] });
-    const r = await fetchYouTubeCommentReplies('tok', { parentId: 'c1', videoId: 'vid-1', since: SINCE, pageCap: 5, read: s.read });
+    const r = await fetchYouTubeCommentReplies('co-1', 'tok', { parentId: 'c1', videoId: 'vid-1', since: SINCE, pageCap: 5, read: s.read });
     expect(ids(r.rows)).toEqual(['c1.r2']);
     expect(s.calls).toHaveLength(2);
   });
 
   it('CRITICAL: capped is exhausted:false + the token; resuming starts there', async () => {
     const s = seam({ comments: [{ items: [comment('c1.r1', '2026-12-03T00:00:00Z', { parentId: 'c1' })], nextPageToken: 'r2' }] });
-    const r = await fetchYouTubeCommentReplies('tok', { parentId: 'c1', videoId: 'vid-1', since: null, pageCap: 1, read: s.read });
+    const r = await fetchYouTubeCommentReplies('co-1', 'tok', { parentId: 'c1', videoId: 'vid-1', since: null, pageCap: 1, read: s.read });
     expect(r).toEqual(expect.objectContaining({ exhausted: false, nextPageToken: 'r2' }));
     const resumed = seam({ comments: [{ items: [] }] });
-    await fetchYouTubeCommentReplies('tok', { parentId: 'c1', videoId: 'vid-1', since: null, pageCap: 1, pageToken: 'r2', read: resumed.read });
+    await fetchYouTubeCommentReplies('co-1', 'tok', { parentId: 'c1', videoId: 'vid-1', since: null, pageCap: 1, pageToken: 'r2', read: resumed.read });
     expect(resumed.calls[0].params.pageToken).toBe('r2');
   });
 });
@@ -441,7 +446,7 @@ describe('G conditions on 885616f17 (CT 12-10): F1 malformed 2xx, F3 per-read ti
     ['playlistItems (uploads)', (read, o) => listYouTubeRecentUploads(ACCT, 'tok', { since: SINCE, ...o, read }), 'playlistItems', { channels: [channels] }],
     ['commentThreads per video', (read, o) => listYouTubeVideoComments(ACCT, 'tok', POST, { since: SINCE, ...o, read }), 'commentThreads', {}],
     ['commentThreads channel-wide', (read, o) => listYouTubeChannelComments(ACCT, 'tok', { since: SINCE, ...o, read }), 'commentThreads', {}],
-    ['comments (reply sweep)', (read, o) => fetchYouTubeCommentReplies('tok', { parentId: 'c1', videoId: 'vid-1', since: SINCE, ...o, read }), 'comments', {}],
+    ['comments (reply sweep)', (read, o) => fetchYouTubeCommentReplies('co-1', 'tok', { parentId: 'c1', videoId: 'vid-1', since: SINCE, ...o, read }), 'comments', {}],
   ];
 
   describe.each(runs)('F1 %s', (_name, call, resource, before) => {
@@ -463,7 +468,7 @@ describe('G conditions on 885616f17 (CT 12-10): F1 malformed 2xx, F3 per-read ti
     const s = seam({ commentThreads: [{ items: [] }, { items: [] }], comments: [{ items: [] }] });
     expect(await listYouTubeChannelComments(ACCT, 'tok', { since: SINCE, pageCap: 3, read: s.read })).toEqual({ rows: [], exhausted: true, nextPageToken: null });
     expect(await listYouTubeVideoComments(ACCT, 'tok', POST, { since: SINCE, pageCap: 3, read: s.read })).toEqual({ rows: [], exhausted: true, nextPageToken: null });
-    expect(await fetchYouTubeCommentReplies('tok', { parentId: 'c1', videoId: 'vid-1', since: SINCE, pageCap: 3, read: s.read })).toEqual({ rows: [], exhausted: true, nextPageToken: null });
+    expect(await fetchYouTubeCommentReplies('co-1', 'tok', { parentId: 'c1', videoId: 'vid-1', since: SINCE, pageCap: 3, read: s.read })).toEqual({ rows: [], exhausted: true, nextPageToken: null });
   });
 
   it('F3: with no caller signal, EACH read gets its own timeout signal (not one 15 s budget across all pages)', async () => {
@@ -551,7 +556,7 @@ describe('normaliseYouTubeComment (pure)', () => {
       comments: [{ items: [comment('c1.own2', '2026-12-02T03:00:00Z', own)] }],
     });
     const t = await listYouTubeChannelComments(ACCT, 'tok', { since: SINCE, pageCap: 1, read: s.read });
-    const r = await fetchYouTubeCommentReplies('tok', { parentId: 'c1', videoId: 'vid-1', since: SINCE, pageCap: 1, read: s.read });
+    const r = await fetchYouTubeCommentReplies('co-1', 'tok', { parentId: 'c1', videoId: 'vid-1', since: SINCE, pageCap: 1, read: s.read });
     const rows = [...t.rows, ...r.rows].map((raw) => normaliseYouTubeComment(ACCT, raw)!);
     const by = Object.fromEntries(rows.map((x) => [x.platform_message_id, x]));
     expect(by['c1.own']).toEqual(expect.objectContaining({ message_type: 'reply', platform_parent_id: 'c1', direction: 'outgoing' }));

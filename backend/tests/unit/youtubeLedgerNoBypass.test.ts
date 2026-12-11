@@ -54,7 +54,7 @@ export const PENDING_MIGRATION: Pending[] = [
   { file: 'backend/services/socialPlatformPublisher.ts', contains: 'youtube/v3/videos?part=snippet,status', count: 1, why: 'legacy publisher videos.insert (:154)', owner: 'SOCIAL-3E', movesIn: 'YouTube publishing call-site package' },
   // polling / engagement (YT-01 owns the adapter + connector)
   { file: 'backend/services/platformAdapters/youtubeAdapter.ts', contains: 'https://www.googleapis.com/youtube/v3', count: 1, why: 'YOUTUBE_API base for comment / channel reads (:25 :77 :108 :130)', owner: 'YT-01', movesIn: 'native-post YouTube source (design §10)' },
-  { file: 'backend/services/platformConnectors/youtubeConnector.ts', contains: 'youtube/v3/comments?part=snippet', count: 1, why: 'reply insert (:13-14)', owner: 'YT-01', movesIn: 'native-post YouTube source (design §10)' },
+  { file: 'backend/services/platformConnectors/youtubeConnector.ts', contains: 'youtube/v3/comments?part=snippet', count: 1, why: 'reply insert (comments.insert)', owner: 'YT-01', movesIn: 'metered by meterYouTubeReplyWrite (write, never refused) — 5b-pre' },
   // analytics
   { file: 'backend/services/platformAnalyticsIngester.ts', contains: 'youtube/v3/', count: 2, why: 'videos / channels statistics (:215 :237)', owner: 'SOCIAL-3E', movesIn: 'YouTube analytics call-site package' },
   // probes / account checks / OAuth (SOCIAL-3E: token lifecycle)
@@ -69,7 +69,10 @@ export const PENDING_MIGRATION: Pending[] = [
  * declaration excluded). A new use (a new unmetered call) or a removed one (a migration) fails until this is updated.
  */
 export const URL_CONSTANT_USES: Array<{ file: string; identifier: string; uses: number; owner: Owner }> = [
-  { file: 'backend/services/platformAdapters/youtubeAdapter.ts', identifier: 'YOUTUBE_API', uses: 3, owner: 'YT-01' },
+  // 5b-pre: 3 -> 2. The legacy replyToComment no longer builds `${YOUTUBE_API}/comments?part=snippet` (it refuses before
+  // any request, R8b). Left: youTubeGet's `${YOUTUBE_API}/${path}` (metered: reached only through meteredYouTubeRead,
+  // pinned below) and the connection test's `${YOUTUBE_API}/channels`.
+  { file: 'backend/services/platformAdapters/youtubeAdapter.ts', identifier: 'YOUTUBE_API', uses: 2, owner: 'YT-01' },
 ];
 
 /** N-a: literals that look like PIECES of a split YouTube URL; each must be named here (none today). */
@@ -87,11 +90,8 @@ export const CALL_SITE_PINS: Array<{ file: string; contains: string; owner: Owne
   // N-b: pinned on the YOUTUBE_API use itself (a generic fetch line could stay while the call moved).
   // The commentThreads read goes through youTubeGet, which builds `${YOUTUBE_API}/${path}` (its fetch is pinned below).
   { file: 'backend/services/platformAdapters/youtubeAdapter.ts', contains: "await youTubeGet('commentThreads',", owner: 'YT-01' },
-  // 5b native-post read seam (G F2 on 885616f17): defaultYouTubeRead reaches youTubeGet unmetered for channels /
-  // playlistItems / commentThreads / comments. Moves in 5b-pre (the seam default becomes meteredYouTubeRead); no native
-  // YouTube run before then (CT condition).
-  { file: 'backend/services/platformAdapters/youtubeAdapter.ts', contains: 'youTubeGet(resource, params, token, signal,', owner: 'YT-01' },
-  { file: 'backend/services/platformAdapters/youtubeAdapter.ts', contains: '`${YOUTUBE_API}/comments?part=snippet`', owner: 'YT-01' },
+  // 5b-pre removed two pins: the native read seam's youTubeGet call (G F2: now reached only through meteredYouTubeRead,
+  // pinned by METERED_SEAM below) and the legacy replyToComment POST (it refuses before any request, R8b).
   { file: 'backend/services/platformAdapters/youtubeAdapter.ts', contains: 'const response = await fetch(u.toString(), {', owner: 'YT-01' },
   { file: 'backend/services/platformAdapters/youtubeAdapter.ts', contains: '`${YOUTUBE_API}/channels`', owner: 'YT-01' },
   { file: 'backend/services/platformConnectors/youtubeConnector.ts', contains: 'const { data } = await providerRequest(', owner: 'YT-01' },
@@ -210,7 +210,8 @@ describe('WP-YT-LEDGER S1: no YouTube Data API call outside the ledger (static)'
     // 17 at c49a8bc16 (G's 15 call sites; :13-14 and :86-87 are one call each, the upload was initiate + PUT).
     // YT-01 on main: -2 videos.update PUTs (YT-3), +1 because the upload PUT became status-query + chunk PUTs: 16.
     // 5b: +1 the native read seam's youTubeGet call (G F2): 17.
-    expect(CALL_SITE_PINS).toHaveLength(17);
+    // 5b-pre: -1 that seam call (metered now; METERED_SEAM pins it), -1 the legacy reply POST (removed): 15.
+    expect(CALL_SITE_PINS).toHaveLength(15);
   });
 
   it('every pending entry names an owner and the package it moves in', () => {
@@ -218,6 +219,32 @@ describe('WP-YT-LEDGER S1: no YouTube Data API call outside the ledger (static)'
       expect(['SOCIAL-3E', 'YT-01']).toContain(p.owner);
       expect(p.movesIn.length).toBeGreaterThan(0);
     }
+  });
+
+  // 5b-pre: the decorator's own accepted call. The native read seam's youTubeGet call lives in ONE unmetered inner read,
+  // and that inner read is referenced exactly ONCE: as the argument of meteredYouTubeRead(...). A second reference
+  // (an unmetered use of the inner read) or a call moved out of it fails.
+  it('METERED_SEAM: the native seam reaches youTubeGet only through meteredYouTubeRead', () => {
+    const file = 'backend/services/platformAdapters/youtubeAdapter.ts';
+    const src = read(file);
+    expect(src).toMatch(/const unmeteredYouTubeRead: YouTubeRead = \(resource, params, token, signal\) =>\s+youTubeGet\(resource, params, token, signal,/);
+    expect(src.split('youTubeGet(resource, params, token, signal,').length - 1).toBe(1);
+    expect(identifierUses(file, src, 'unmeteredYouTubeRead')).toBe(1);
+    expect(src).toContain('meteredYouTubeRead({ companyId: company }, unmeteredYouTubeRead)');
+  });
+  // G on 5271b3d73 (N3): youTubeGet itself is pinned at its current identifier count (its declaration, the metered seam's
+  // inner read, and the legacy fetchComments read - PL-265, owner YT-01). A new call site, metered or not, fails here.
+  it('METERED_SEAM (N3): youTubeGet has exactly 3 identifier uses in the adapter', () => {
+    const file = 'backend/services/platformAdapters/youtubeAdapter.ts';
+    expect(identifierUses(file, read(file), 'youTubeGet')).toBe(3);
+  });
+  it('RED CONTROL (N3): a planted youTubeGet call changes its count', () => {
+    const src = read('backend/services/platformAdapters/youtubeAdapter.ts') + "\nexport const leak2 = () => youTubeGet('videos', {}, 't', new AbortController().signal, 'posts');\n";
+    expect(identifierUses('x.ts', src, 'youTubeGet')).toBe(4);
+  });
+  it('RED CONTROL (METERED_SEAM): a second, unmetered use of the inner read changes its count', () => {
+    const src = read('backend/services/platformAdapters/youtubeAdapter.ts') + '\nexport const leak = unmeteredYouTubeRead;\n';
+    expect(identifierUses('x.ts', src, 'unmeteredYouTubeRead')).toBe(2);
   });
 
   // ── red controls: the checker itself ──

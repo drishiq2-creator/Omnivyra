@@ -29,8 +29,8 @@ export const youtubeNativeSource: NativeEngagementSource = {
     listing(await listYouTubeVideoComments(acct, token, post, { since: o.since, pageCap: o.pageCap, pageToken: o.pageToken })),
   listChannelComments: async (acct, token, o) =>
     listing(await listYouTubeChannelComments(acct, token, { since: o.since, pageCap: o.pageCap, pageToken: o.pageToken })),
-  listReplies: async (_acct, token, parent, o) =>
-    listing(await fetchYouTubeCommentReplies(token, {
+  listReplies: async (acct, token, parent, o) =>
+    listing(await fetchYouTubeCommentReplies(acct.company_id, token, {
       parentId: parent.platformCommentId,
       videoId: parent.platformPostId,
       since: o.since,

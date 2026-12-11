@@ -15,7 +15,8 @@ import type {
 } from './baseAdapter';
 import { withRateLimit, fetchJsonWithBearer, COMMENT_FETCH_TIMEOUT_MS } from './baseAdapter';
 import { ProviderRequestError, type ProviderFailureKind } from '../engagement/providerRequestError';
-import { isYouTubeQuotaRefusal } from '../youtube/youtubeQuotaLedger';
+import { isYouTubeQuotaRefusal, youtubeReadUnitsFor } from '../youtube/youtubeQuotaLedger';
+import { meteredYouTubeRead, requireYouTubeMeterCompany, YouTubeMeterNoTenantError } from '../youtube/youtubeNativeMeter';
 import type {
   NativeAccount,
   NativePost,
@@ -277,9 +278,12 @@ function inlineReplies(threads: any[]): { replies: any[]; incompleteThreadIds: s
  * listReplies).
  *
  * Rules every function keeps:
- *   - each provider read goes through ONE injected seam (YouTubeRead), which
- *     defaults to youTubeGet; when the quota ledger's read wrapper lands
- *     (5b-pre) the default is swapped, nothing else changes;
+ *   - each provider read goes through ONE seam (YouTubeRead). The default is
+ *     METERED (5b-pre): meteredYouTubeRead debits the quota ledger under the
+ *     account's company before each request. An injected o.read (tests) is
+ *     used as given;
+ *   - a read with no company (null / blank company_id) is refused with
+ *     YT_METER_NO_TENANT before ANY request, injected seam or not (R10);
  *   - a capped read returns exhausted:false + nextPageToken, never a silently
  *     short "complete" answer;
  *   - `since` applies to each row's OWN createdAt (contract); YouTube does not
@@ -303,17 +307,29 @@ export type YouTubeRead = (
 ) => Promise<any>;
 
 /**
- * Quota units per page of each read these functions make, from Google's
- * published cost table (every *.list page = 1 unit). Kept in step with the
- * ledger's youtubeUnitsFor by a unit test.
- * TODO(5b-pre, YT-01): once the seam default is meteredYouTubeRead the ledger
- * prices each read itself; then this table is only documentation - derive it
- * from youtubeUnitsFor or drop it in that change (G F5 on 885616f17).
+ * Quota units per page of each read these functions make (documentation: the
+ * meter prices each read itself). Derived from the ledger's price table, never
+ * hand-written (G F5 on 885616f17).
  */
-export const YOUTUBE_NATIVE_READ_UNITS = { channels: 1, playlistItems: 1, commentThreads: 1, comments: 1 } as const;
+export const YOUTUBE_NATIVE_READ_UNITS = {
+  channels: youtubeReadUnitsFor('channels'),
+  playlistItems: youtubeReadUnitsFor('playlistItems'),
+  commentThreads: youtubeReadUnitsFor('commentThreads'),
+  comments: youtubeReadUnitsFor('comments'),
+} as const;
 
-const defaultYouTubeRead: YouTubeRead = (resource, params, token, signal) =>
+/** The UNMETERED request. Referenced ONLY as the argument of meteredYouTubeRead (pinned by the ledger guard). */
+const unmeteredYouTubeRead: YouTubeRead = (resource, params, token, signal) =>
   youTubeGet(resource, params, token, signal, resource === 'channels' || resource === 'playlistItems' ? 'posts' : 'comments');
+
+/**
+ * The read seam for ONE native call: refuses a missing company first (R10, before any request, injected seam or
+ * not), then the injected read as given, else the metered default under that company.
+ */
+function readSeamFor(companyId: unknown, o: NativeReadOptions, where: string): YouTubeRead {
+  const company = requireYouTubeMeterCompany(companyId, where);
+  return o.read ?? meteredYouTubeRead({ companyId: company }, unmeteredYouTubeRead);
+}
 
 /** What a RawComment from these functions carries in `resource`: the comment resource and, for a top-level comment, its thread's reply count. */
 export type YouTubeRawResource = { comment: any; threadTotalReplyCount: number | null };
@@ -397,6 +413,10 @@ function itemsOf(data: any, resource: string): any[] {
  */
 function typedReadError(error: unknown, resource: string): unknown {
   if (error instanceof ProviderRequestError || isYouTubeQuotaRefusal(error)) return error;
+  // G F3 on 5271b3d73: OUR typed refusals are not a lost provider answer. A missing tenant (the contract maps
+  // YT_METER_NO_TENANT to stopped 'tenant') and an unpriceable resource (a code defect) pass through unchanged.
+  if (error instanceof YouTubeMeterNoTenantError) return error;
+  if (error instanceof Error && error.message.startsWith('YOUTUBE_READ_RESOURCE_UNKNOWN:')) return error;
   const name = typeof (error as any)?.name === 'string' ? String((error as any).name).slice(0, 40) : 'Error';
   return new ProviderRequestError({
     provider: 'youtube',
@@ -456,7 +476,7 @@ export async function listYouTubeRecentUploads(
   token: string,
   o: PostListOptions & NativeReadOptions,
 ): Promise<{ posts: NativePost[]; exhausted: boolean }> {
-  const read = o.read ?? defaultYouTubeRead;
+  const read = readSeamFor(acct?.company_id, o, 'listYouTubeRecentUploads');
   const sinceMs = sinceMsOf(o.since, true);
   const cap = pageCapOf(o.pageCap);
   const channels = await nativeRead(read, 'channels', { part: 'contentDetails', id: acct.platform_user_id, maxResults: '1' }, token, signalFor(o));
@@ -509,12 +529,13 @@ type ThreadListing = { rows: RawComment[]; exhausted: boolean; nextPageToken: st
  * backoffs) with the ORIGINAL error.
  */
 async function listCommentThreads(
+  companyId: unknown,
   token: string,
   filter: { videoId: string } | { allThreadsRelatedToChannelId: string },
   o: CommentListOptions & NativeReadOptions,
   onRead?: (error: unknown | null) => void,
 ): Promise<ThreadListing> {
-  const read = o.read ?? defaultYouTubeRead;
+  const read = readSeamFor(companyId, o, 'listCommentThreads');
   const sinceMs = sinceMsOf(o.since, false);
   const cap = pageCapOf(o.pageCap);
   const fallbackVideoId = 'videoId' in filter ? filter.videoId : null;
@@ -570,15 +591,16 @@ async function listCommentThreads(
  * as in fetchComments: a backed-off video is answered without a read.
  */
 export async function listYouTubeVideoComments(
-  _acct: NativeAccount,
+  acct: NativeAccount,
   token: string,
   post: NativePost,
   o: CommentListOptions & NativeReadOptions,
 ): Promise<ThreadListing> {
+  requireYouTubeMeterCompany(acct?.company_id, 'listYouTubeVideoComments'); // R10: before the backoff answer too
   const videoId = post.platformPostId;
   const backedOff = backoffError(videoId);
   if (backedOff) throw backedOff;
-  return listCommentThreads(token, { videoId }, o, (error) => recordCommentFetchOutcome(videoId, error));
+  return listCommentThreads(acct.company_id, token, { videoId }, o, (error) => recordCommentFetchOutcome(videoId, error));
 }
 
 /**
@@ -592,7 +614,7 @@ export async function listYouTubeChannelComments(
   token: string,
   o: CommentListOptions & NativeReadOptions,
 ): Promise<ThreadListing> {
-  return listCommentThreads(token, { allThreadsRelatedToChannelId: acct.platform_user_id }, o);
+  return listCommentThreads(acct?.company_id, token, { allThreadsRelatedToChannelId: acct?.platform_user_id }, o);
 }
 
 /**
@@ -603,10 +625,11 @@ export async function listYouTubeChannelComments(
  * `since` (their own createdAt) are left out.
  */
 export async function fetchYouTubeCommentReplies(
+  companyId: string,
   token: string,
   o: { parentId: string; videoId: string } & CommentListOptions & NativeReadOptions,
 ): Promise<ThreadListing> {
-  const read = o.read ?? defaultYouTubeRead;
+  const read = readSeamFor(companyId, o, 'fetchYouTubeCommentReplies');
   const sinceMs = sinceMsOf(o.since, false);
   const cap = pageCapOf(o.pageCap);
   const rows: RawComment[] = [];
@@ -712,39 +735,17 @@ export const youtubeAdapter: IPlatformAdapter = {
     });
   },
 
+  /**
+   * 5b-pre (CT D3 (i), a deliberate FAIL-CLOSED change to a dead path): this legacy reply has NO production caller
+   * (pinned by a repo scan) and was never metered. A YouTube reply is sent ONLY by the community-AI connector
+   * (platformConnectors/youtubeConnector.ts), which meters it first. So this refuses before any request.
+   */
   async replyToComment(
-    threadId: string,
-    message: string,
-    credentials: PlatformCredentials
+    _threadId: string,
+    _message: string,
+    _credentials: PlatformCredentials
   ): Promise<{ success: boolean; error?: string }> {
-    return withRateLimit('youtube', async () => {
-    try {
-      const body = {
-        snippet: {
-          parentId: threadId,
-          textOriginal: message,
-        },
-      };
-      const res = await fetch(
-        `${YOUTUBE_API}/comments?part=snippet`,
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${credentials.access_token}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify(body),
-        }
-      );
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}));
-        throw new Error(err?.error?.message || 'YouTube reply failed');
-      }
-      return { success: true };
-    } catch (e: any) {
-      return { success: false, error: e?.message || 'YouTube reply failed' };
-    }
-    });
+    return { success: false, error: 'YOUTUBE_REPLY_VIA_CONNECTOR_ONLY' };
   },
 
   async likeComment(
