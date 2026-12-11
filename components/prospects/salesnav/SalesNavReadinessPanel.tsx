@@ -68,8 +68,6 @@ const SIGNED_OUT_TEXT: Record<string, string> = {
   ORG_MISMATCH: 'The extension session belonged to a different company.',
 };
 const MEMBERSHIP_STOP = new Set(['MEMBERSHIP_REMOVED', 'COMPANY_SUSPENDED']);
-/** Notice wording that counsel has finalised (restrictionAck.ts status). Anything else - today 'placeholder' - is a draft. */
-const NOTICE_FINAL = new Set(['final', 'approved']);
 
 function Row({ id, title, tone, children }: { id: string; title: string; tone: Tone; children: React.ReactNode }) {
   return (
@@ -278,7 +276,7 @@ export default function SalesNavReadinessPanel({
   const authorised = readiness?.providerAuthorisation?.extension === true;
   // M-5: a partial readiness object (older / newer server) is treated as not read, never as a crash
   const agreement = readiness?.customerAgreement;
-  const notice = agreement?.notice;
+  const acceptance = agreement?.acceptance;
 
   const pairButton = (label: string) => (
     <button type="button" disabled={pairing} onClick={() => { void signIn(); }} data-testid="readiness-pair"
@@ -402,13 +400,16 @@ export default function SalesNavReadinessPanel({
         )}
 
         {/* 7. customer agreement */}
-        {!agreement || !notice ? (
+        {/* P2 (CT D1 + G C2): the SN agreement acceptance as the gate decided it - the retired notice is not shown */}
+        {!agreement || !acceptance ? (
           <Row id="agreement" title="Customer agreement" tone="unknown"><p>Couldn&apos;t check.</p></Row>
         ) : (
-          <Row id="agreement" title="Customer agreement" tone={!NOTICE_FINAL.has(notice.wordingStatus) || agreement.providerAgreement !== 'approved' ? 'unavailable' : notice.accepted ? 'ready' : 'action'}>
-            {!NOTICE_FINAL.has(notice.wordingStatus)
-              ? <p>The LinkedIn customer notice is a draft awaiting legal review, so it cannot be accepted yet.</p>
-              : <p>{notice.accepted === true ? 'Your company has accepted the LinkedIn notice.' : notice.accepted === null ? "We couldn't check whether your company accepted the LinkedIn notice." : 'Your company has not accepted the LinkedIn notice yet.'}</p>}
+          <Row id="agreement" title="Customer agreement" tone={agreement.providerAgreement !== 'approved' ? 'unavailable'
+            : acceptance === 'accepted' ? 'ready' : acceptance === 'not_accepted' ? 'action' : acceptance === 'unreadable' ? 'unknown' : 'unavailable'}>
+            <p>{acceptance === 'accepted' ? 'Your company has accepted the Sales Navigator agreement.'
+              : acceptance === 'not_accepted' ? 'Your company has not accepted the Sales Navigator agreement at its current version. A Company Admin accepts it in Customer agreement.'
+                : acceptance === 'unreadable' ? "We couldn't check whether your company accepted the Sales Navigator agreement. Please try again."
+                  : 'Checked once the earlier steps are in place.'}</p>
             {agreement.providerAgreement !== 'approved' && (
               <p>{READINESS_REASON_TEXT[agreement.providerAgreement === 'draft' ? 'provider_agreement_draft' : 'provider_agreement_unavailable']}</p>
             )}

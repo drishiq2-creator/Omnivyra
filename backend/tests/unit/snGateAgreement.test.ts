@@ -22,8 +22,18 @@ import { approvedCatalogue, ledgerAccepting, ORG } from '../helpers/tpigGateHarn
 const ctx = { organizationId: ORG, initiatedBy: 'user-1' };
 const flagsOn = async () => ({ enabled: true, reason: 'on' }) as never;
 const LEGAL = { [salesNavLegalSwitch('unipile')]: 'true' };
-const dec = (state: string, allowed = false): TpigDecision =>
-  ({ allowed, state, providerKey: SALESNAV_TPIG_PROVIDER_KEY, agreementId: 'a', agreementVersion: 'v1', missingScopes: [] }) as never;
+// an allowed decision carries the consent record it rests on (decideFromRows: consentRecordId = the ledger row id)
+const dec = (state: string, allowed = false, over: Record<string, unknown> = {}): TpigDecision =>
+  ({ allowed, state, providerKey: SALESNAV_TPIG_PROVIDER_KEY, agreementId: 'a', agreementVersion: 'v1', missingScopes: [],
+    consentRecordId: allowed ? 'cr-1' : null, ...over }) as never;
+const SN_ID = 'provider-salesnav-linkedin_sales_navigator';
+/** The approved test catalogue with the SN agreement overridden (status / placeholder) - test DI only. */
+const withSn = (over: Record<string, unknown>) => {
+  const c = approvedCatalogue();
+  const agreements = new Map(c.agreements);
+  agreements.set(SN_ID, { ...c.agreements.get(SN_ID)!, ...over } as never);
+  return { ...c, agreements } as never;
+};
 
 beforeEach(() => readAckSpy.mockReset());
 
@@ -40,6 +50,18 @@ describe('P2 gate step 3 - the SN agreement must be APPROVED', () => {
     expect(await salesNavRouteGate(ctx, 'unipile', { env: LEGAL, evaluate: flagsOn, catalogue: throwing } as never))
       .toEqual({ allowed: false, reason: 'tpig_agreement:unreadable' });
   });
+  // G S1 (P2c1 review): status 'approved' alone is not enough - an APPROVED PLACEHOLDER text never passes step 3
+  it('G S1: an APPROVED but PLACEHOLDER SN agreement -> notice_not_final; decide is never consulted', async () => {
+    const decide = jest.fn(async () => dec('current', true));
+    expect(await salesNavRouteGate(ctx, 'unipile', { env: LEGAL, evaluate: flagsOn, catalogue: withSn({ status: 'approved', placeholder: true }), decide } as never))
+      .toEqual({ allowed: false, reason: 'notice_not_final' });
+    expect(decide).not.toHaveBeenCalled();
+    // CONTROL: the same agreement, not a placeholder, reaches decide and clears
+    const decide2 = jest.fn(async () => dec('current', true));
+    expect(await salesNavRouteGate(ctx, 'unipile', { env: LEGAL, evaluate: flagsOn, catalogue: withSn({ status: 'approved', placeholder: false }), decide: decide2 } as never))
+      .toEqual({ allowed: true, reason: 'cleared' });
+    expect(decide2).toHaveBeenCalledTimes(1);
+  });
 });
 
 describe('P2 gate step 4 - decide, not assert; reasons name the agreement state', () => {
@@ -53,11 +75,29 @@ describe('P2 gate step 4 - decide, not assert; reasons name the agreement state'
       expect.objectContaining({ catalogue: expect.anything() }),
     );
   });
-  it.each(['required', 'withdrawn', 'superseded', 'text_changed', 'scope_not_accepted', 'tenant_unresolved'])(
+  it.each(['required', 'withdrawn', 'superseded', 'text_changed', 'scope_not_accepted'])(
     'decision %s -> tpig_agreement:%s', async (state) => {
       expect(await salesNavRouteGate(ctx, 'unipile', { ...open(), decide: async () => dec(state) } as never))
         .toEqual({ allowed: false, reason: `tpig_agreement:${state}` });
     });
+  // G N4: decide answers tenant_unresolved / provider_unresolved WITHOUT a provider key (decision(): providerKey null) -
+  // the gate names that state, not provider_mismatch. (The earlier pin used an impossible tenant_unresolved WITH a key.)
+  it.each(['tenant_unresolved', 'provider_unresolved'])('decision %s (providerKey null, as decide answers it) -> tpig_agreement:%s', async (state) => {
+    expect(await salesNavRouteGate(ctx, 'unipile', { ...open(), decide: async () => dec(state, false, { providerKey: null }) } as never))
+      .toEqual({ allowed: false, reason: `tpig_agreement:${state}` });
+  });
+  // G S2: allowed:true alone never opens SN - only a CURRENT acceptance resting on a consent record does
+  it.each([
+    ['transition_grace with no consent record', dec('transition_grace', true, { consentRecordId: null }), 'tpig_agreement:transition_grace'],
+    ['transition_grace even WITH a consent record (SN has no grace)', dec('transition_grace', true), 'tpig_agreement:transition_grace'],
+    ['current but NO consent record', dec('current', true, { consentRecordId: null }), 'tpig_agreement:unreadable'],
+    ['current with a blank consent record', dec('current', true, { consentRecordId: '' }), 'tpig_agreement:unreadable'],
+  ])('G S2: allowed:true + %s -> CLOSED', async (_l, d, reason) => {
+    expect(await salesNavRouteGate(ctx, 'unipile', { ...open(), decide: async () => d } as never)).toEqual({ allowed: false, reason });
+  });
+  it.each(['current', 'current_immaterial_update'])('G S2 CONTROL: allowed + %s + a consent record -> cleared', async (state) => {
+    expect(await salesNavRouteGate(ctx, 'unipile', { ...open(), decide: async () => dec(state, true) } as never)).toEqual({ allowed: true, reason: 'cleared' });
+  });
   it('decision unreadable -> tpig_agreement:unreadable', async () => {
     expect((await salesNavRouteGate(ctx, 'unipile', { ...open(), decide: async () => dec('unreadable') } as never)).reason)
       .toBe('tpig_agreement:unreadable');

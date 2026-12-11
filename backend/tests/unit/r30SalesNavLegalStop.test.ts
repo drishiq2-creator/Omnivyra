@@ -1,5 +1,6 @@
 /**
- * Round 30 / P0-1 — the legal stop on /bind, /ack and /runs/:id/pages (closes K18), server-side.
+ * Round 30 / P0-1 — the legal stop on /bind, /ack and /runs/:id/pages (closes K18), server-side. (P2 2026-12-11: /ack is
+ * retired - 410, nothing recorded under any switch value - see its describe.)
  *
  * Every case runs the REAL default switch read (process.env.SALESNAV_EXTENSION_LEGAL_CLEARED through
  * salesNavLegalCleared) - nothing here injects `legalCleared`, except the one case that proves an unreadable switch
@@ -10,6 +11,12 @@
  * unauthorised caller is answered by auth, not by the guard; the tenant comes from the verified session; and the
  * unrelated extension routes (status, open run, pause, close, cancel) keep working under the stop.
  */
+// P2 commit 2: the REAL recordSalesNavAck is spied on - the retired /ack must never reach it, cleared or not
+const mockRecordAck = jest.fn();
+jest.mock('../../services/salesNav/restrictionAck', () => ({
+  ...jest.requireActual('../../services/salesNav/restrictionAck'),
+  recordSalesNavAck: (...a: unknown[]) => mockRecordAck(...a),
+}));
 import {
   bindHandler, cancelRunExtensionHandler, closeHandler, openRunHandler, pagesHandler, pauseHandler, statusHandler,
   type SalesNavExtensionDeps,
@@ -224,31 +231,28 @@ describe('submitPage (shared loop) - the in-process RPA route is stopped too', (
   });
 });
 
-describe('POST /ack under the legal stop', () => {
+// SN switch-on P2 commit 2 (CT D1 2026-12-11) - NAMED CONTRACT CHANGE: POST /ack is RETIRED (410
+// ACK_REPLACED_BY_AGREEMENT). K18 held "no acknowledgement is recorded under the legal stop"; it is now unconditional:
+// nothing is recorded under ANY switch value (the former "true" control recorded; it now answers 410 too).
+describe('POST /ack is retired - nothing is recorded under the legal stop (or ever)', () => {
   const signedIn = async (_req: any, _res: any, companyId?: string) => (companyId === ORG ? { userId: USER } : null) as any;
   const body = { transport: 'extension', shownVersion: 'v', shownTextSha256: 'h' };
   const uiDeps = (over: Partial<SalesNavUiDeps> = {}) => {
-    const recordAck = jest.fn(async () => ({ recorded: true }));
-    // SN B1: /ack is Company Admin only (salesNavAckAdminOnly.test.ts); the caller here is the company's admin
     const userCompanyRole = async () => ({ role: 'COMPANY_ADMIN' as never, userId: '00000000-0000-4000-8000-0000000000ad' });
-    return { recordAck, deps: { requireTenant: signedIn, userCompanyRole, recordAck: recordAck as never, ...over } as SalesNavUiDeps };
+    return { deps: { requireTenant: signedIn, userCompanyRole, ...over } as SalesNavUiDeps };
   };
+  beforeEach(() => mockRecordAck.mockReset());
 
-  it.each(CLOSED)('switch %p -> 403 and NO acknowledgement is written', async (v) => {
+  it.each([...CLOSED, 'true'])('switch %p -> 410 ACK_REPLACED_BY_AGREEMENT and NO acknowledgement is written', async (v) => {
     setSwitch(v);
     const u = uiDeps();
-    const { req, res } = call('POST', body, { companyId: ORG });
-    await ackHandler(req, res, u.deps);
-    expectBlocked(res);
-    expect(u.recordAck).not.toHaveBeenCalled();
-  });
-  it('control: "true" records it for the VERIFIED tenant and user', async () => {
-    setSwitch('true');
-    const u = uiDeps();
-    const { req, res } = call('POST', body, { companyId: ORG });
-    await ackHandler(req, res, u.deps);
-    expect(res._status).toBe(200);
-    expect(u.recordAck).toHaveBeenCalledWith({ organizationId: ORG, initiatedBy: USER }, expect.objectContaining({ transport: 'extension' }));
+    for (const transport of ['extension', 'rpa']) {
+      const { req, res } = call('POST', { ...body, transport }, { companyId: ORG });
+      await ackHandler(req, res, u.deps);
+      expect(res._status).toBe(410);
+      expect(res._json).toEqual({ error: 'ACK_REPLACED_BY_AGREEMENT' });
+    }
+    expect(mockRecordAck).not.toHaveBeenCalled();
   });
   it('tenant isolation: a caller who is not a member of companyId is refused by the tenant check, never reaching the guard or the write', async () => {
     for (const v of ['true', undefined]) {
@@ -260,24 +264,8 @@ describe('POST /ack under the legal stop', () => {
       expect(res._status).toBe(403);
       expect(res._json).toEqual({ error: 'FORBIDDEN' });
       expect(legalCleared).not.toHaveBeenCalled();
-      expect(u.recordAck).not.toHaveBeenCalled();
+      expect(mockRecordAck).not.toHaveBeenCalled();
     }
-  });
-  it('an unreadable switch fails closed', async () => {
-    const u = uiDeps({ legalCleared: () => { throw new Error('config unavailable'); } });
-    const { req, res } = call('POST', body, { companyId: ORG });
-    await ackHandler(req, res, u.deps);
-    expectBlocked(res);
-    expect(u.recordAck).not.toHaveBeenCalled();
-  });
-  it('the RPA transport has its own switch: the extension switch "true" does not clear an rpa ack', async () => {
-    setSwitch('true');
-    delete process.env.SALESNAV_RPA_LEGAL_CLEARED;
-    const u = uiDeps();
-    const { req, res } = call('POST', { ...body, transport: 'rpa' }, { companyId: ORG });
-    await ackHandler(req, res, u.deps);
-    expectBlocked(res);
-    expect(u.recordAck).not.toHaveBeenCalled();
   });
 });
 

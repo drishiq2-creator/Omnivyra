@@ -24,7 +24,7 @@ import { pairExtensionWithClaimCode, pairProductExtension, requestProductExtensi
 import SalesNavAccountsPanel from '@/components/prospects/salesnav/accounts/SalesNavAccountsPanel';
 import SalesNavReadinessPanel from '../SalesNavReadinessPanel';
 import { useSalesNavExtensionAuth } from '../useSalesNavExtensionAuth';
-import { acceptSalesNavRestriction, SalesNavApiError, type SalesNavReadinessReason } from '../salesNavClient';
+import { type SalesNavReadinessReason } from '../salesNavClient';
 import SalesNavOnboardingChecklist from '../onboarding/SalesNavOnboardingChecklist';
 import { SalesNavAgreementHistory, SalesNavAgreementPanel } from '../onboarding/SalesNavAgreementPanel';
 import { loadSetupState } from '../onboarding/onboardingClient';
@@ -48,6 +48,7 @@ export interface SalesNavIntegrationSettingsProps {
    * Super Admin sees the revoke controls (isCompanyAdmin) but has no routine company-level role, and the server refuses
    * it (403 COMPANY_ADMIN_REQUIRED). Display only; the server re-checks.
    */
+  /** P2 (CT D1): kept for callers; the retired notice panel was its only reader (the agreement panel decides itself). */
   canAcceptCompanyAgreements?: boolean;
   /** The server-resolved Omnivyra user id (userIdSource 'server'), else null - never compared otherwise. */
   currentUserId: string | null;
@@ -69,7 +70,7 @@ function Section({ id, anchor, title, testId, children }: { id: string; anchor?:
 const CARD = 'rounded-2xl border border-gray-200 bg-white p-6 shadow-sm';
 
 export default function SalesNavIntegrationSettings({
-  companyId, companyName = null, userName = null, isCompanyAdmin, canAcceptCompanyAgreements = false, currentUserId, probe = requestProductExtensionStatus,
+  companyId, companyName = null, userName = null, isCompanyAdmin, currentUserId, probe = requestProductExtensionStatus,
   pair = pairProductExtension, retryDelaysMs,
 }: SalesNavIntegrationSettingsProps) {
   const [setup, setSetup] = useState<SetupState>({ state: 'loading' });
@@ -95,7 +96,6 @@ export default function SalesNavIntegrationSettings({
 
       <Section id="agreement" anchor={SN_SECTION_ANCHORS.agreement} title="Customer agreement" testId="sn-settings-agreement">
         <AgreementSection companyId={companyId} governance={governance} steps={steps} />
-        <LinkedInNoticeAck companyId={companyId} setup={setup} onChanged={loadSetup} isCompanyAdmin={canAcceptCompanyAgreements} />
       </Section>
 
       <Section id="extension" anchor={SN_SECTION_ANCHORS.extension} title="Browser extension" testId="sn-settings-extension">
@@ -231,72 +231,6 @@ function AgreementSection({ companyId, governance, steps }: { companyId: string;
   );
 }
 
-// -- the LinkedIn notice acknowledgement (moved here from /prospects/salesnav, 2026-12-06) -----------------------
-
-/**
- * The user reads the EXACT LinkedIn notice (setup.ack) and accepts it for the company; the acceptance records the SHOWN
- * version and fingerprint (POST /api/salesnav/ack via acceptSalesNavRestriction). Same conditions as on the old
- * operational page: never offered under the legal stop (the server refuses /ack); an unreadable acceptance state is
- * "couldn't check", never "not accepted"; nothing is offered once accepted.
- * SN B1: the acceptance is company-wide and the server records it only for a Company Admin, so a non-admin is shown the
- * notice with a neutral "Your Company Admin completes this step" line and is never offered Accept.
- */
-function LinkedInNoticeAck({ companyId, setup, onChanged, isCompanyAdmin }: {
-  companyId: string; setup: SetupState; onChanged: () => Promise<void>; isCompanyAdmin: boolean;
-}) {
-  const [agreed, setAgreed] = useState(false);
-  const [accepting, setAccepting] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  if (setup.state !== 'ok') return null;
-  const s = setup.setup;
-  const legalStop = s.gate?.allowed !== true && s.gate?.reason === 'legal_not_cleared';
-  if (legalStop || s.acked === true) return null;
-
-  async function accept() {
-    setAccepting(true); setError(null);
-    try {
-      await acceptSalesNavRestriction(companyId, { version: s.ack.version, textSha256: s.ack.textSha256 });
-    } catch (e) {
-      setError(e instanceof SalesNavApiError && e.code === 'ACK_TEXT_STALE'
-        ? 'The notice changed while you were reading it. Please read the new text.'
-        : e instanceof SalesNavApiError && e.code === 'NOTICE_NOT_FINAL'
-          ? 'This notice is not final yet, so it cannot be accepted. Omnivyra will publish the approved wording.'
-          : "We couldn't record your acceptance. Please try again.");
-    } finally {
-      setAccepting(false); setAgreed(false);
-      await onChanged();
-    }
-  }
-
-  return (
-    <div className={CARD} data-testid="ack-panel">
-      <h3 className="text-base font-semibold text-gray-900">LinkedIn notice</h3>
-      {s.acked === null
-        ? <p className="mt-2 text-sm text-amber-700" role="alert">We couldn&apos;t check whether you&apos;ve already accepted this notice. Please try again.</p>
-        : (
-          <>
-            <p className="mt-3 whitespace-pre-line text-sm text-gray-700" data-testid="ack-text">{s.ack.text}</p>
-            {!isCompanyAdmin
-              ? <p className="mt-4 text-sm text-gray-600" data-testid="ack-admin-only">Your Company Admin completes this step.</p>
-              : (
-                <>
-                  <label className="mt-4 flex items-center gap-2 text-sm text-gray-800">
-                    <input type="checkbox" checked={agreed} onChange={(e) => setAgreed(e.target.checked)} />
-                    I have read this and accept it for my company.
-                  </label>
-                  <button type="button" disabled={!agreed || accepting} onClick={() => { void accept(); }}
-                    className="mt-3 rounded-lg bg-purple-600 px-4 py-2 text-sm font-medium text-white disabled:opacity-50">
-                    {accepting ? 'Saving…' : 'Accept'}
-                  </button>
-                </>
-              )}
-          </>
-        )}
-      {error && <p className="mt-2 text-sm text-red-700" role="alert">{error}</p>}
-    </div>
-  );
-}
-
 // -- Provider authorisation & execution readiness -----------------------------------------------------------------
 
 type ProviderTone = 'ready' | 'info' | 'legal' | 'blocked' | 'unknown' | 'checking';
@@ -382,7 +316,7 @@ function ProviderReadiness({ setup }: { setup: SetupState }) {
                 </ul>
               )}
               {!legal && others.length === 0 && <p>Omnivyra could not say why right now. Who acts: Omnivyra.</p>}
-              {!legal && <p className="font-medium">Next: {others.includes('notice_not_accepted') ? 'A Company Admin acknowledges the LinkedIn notice when it is offered.' : 'Nothing for your company to do; Omnivyra acts.'}</p>}
+              {!legal && <p className="font-medium">Next: {others.includes('notice_not_accepted') ? 'A Company Admin accepts the Sales Navigator agreement in Customer agreement above.' : 'Nothing for your company to do; Omnivyra acts.'}</p>}
             </ProviderLine>
           );
         })}

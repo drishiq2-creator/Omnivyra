@@ -5,7 +5,8 @@
  *   lease claim / renew (extensionRoutes.leaseHandler), /next (loop.decideNextPage), /pages (loop.submitPage),
  *   resume (salesNavEngineSelection.resumeExtraction) - and, by Agent A, the in-process driver before it claims.
  *
- *   open        <=>  the provider's own route gate (gate.ts salesNavRouteGate: legal switch -> tenant flags -> ack) is
+ *   open        <=>  the provider's own route gate (gate.ts salesNavRouteGate: legal switch -> tenant flags -> the SN
+ *                    agreement approved -> the company's acceptance of it; P2 2026-12-11, was "-> ack") is
  *                    allowed AND the TPIG step (governanceTpig.ts; closed while TPIG is 'off') allows the engine.
  *   closed      a DECIDED refusal (legal_not_cleared, tenant_flag_off:*, notice_not_final,
  *               tpig_agreement:<state> incl. not_evaluated, ...). Callers that hold a run may close it refused/gate_closed.

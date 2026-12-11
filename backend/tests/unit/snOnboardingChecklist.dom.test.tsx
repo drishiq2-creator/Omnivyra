@@ -24,7 +24,7 @@ const json = (status: number, body: unknown) => ({ ok: status >= 200 && status <
 
 const STOP_READINESS = {
   providerAuthorisation: { extension: false, playwright: false },
-  customerAgreement: { notice: { wordingStatus: 'placeholder', accepted: false }, providerAgreement: 'draft' },
+  customerAgreement: { acceptance: 'not_evaluated', providerAgreement: 'draft' },
   engines: {
     chrome: { status: 'unavailable', reasons: ['legal_not_cleared', 'governance_off', 'provider_agreement_draft'] },
     playwright: { status: 'unavailable', reasons: ['legal_not_cleared', 'browser_login_disabled', 'governance_off', 'provider_agreement_draft'] },
@@ -472,7 +472,10 @@ describe('agreement UI (TPIG surface on, synthetic approved agreement)', () => {
     confirm.mockRestore();
   });
 
-  it('an accepted agreement with the LinkedIn notice still a draft is not complete (both are needed)', async () => {
+  // SN switch-on P2 commit 2 (CT D1), NAMED CONTRACT CHANGE: the LinkedIn notice acknowledgement is retired - the SN
+  // agreement is the ONE acceptance. Was: "an accepted agreement with the LinkedIn notice still a draft is not complete
+  // (both are needed)"; now an accepted agreement completes the step whatever the (retired) notice says.
+  it('an accepted agreement completes the agreement step on its own (the retired LinkedIn notice is not read)', async () => {
     serve({
       'GET /api/salesnav/setup': json(200, stopSetup),
       'GET /api/integration-governance/agreements': json(200, agreementsBody(agreement(), decision('current'))),
@@ -480,15 +483,15 @@ describe('agreement UI (TPIG surface on, synthetic approved agreement)', () => {
     });
     render(<SalesNavOnboardingChecklist companyId={COMPANY} isCompanyAdmin probe={async () => paired} />);
     await waitFor(() => expect(status('agreement_presented')).toBe('complete'));
-    expect(status('agreement_accepted')).toBe('unavailable');
+    expect(status('agreement_accepted')).toBe('complete');
     expect(within(step('agreement_accepted')).getByText(/accepted version synthetic-sn-1/)).toBeInTheDocument();
-    expect(within(step('agreement_accepted')).getByText(/LinkedIn notice is a draft/)).toBeInTheDocument();
+    expect(within(step('agreement_accepted')).queryByText(/LinkedIn notice/)).toBeNull();
   });
 
   it('CONTROL: every mandatory signal green -> submission step open', async () => {
     const CLEARED = {
       providerAuthorisation: { extension: true, playwright: false },
-      customerAgreement: { notice: { wordingStatus: 'final', accepted: true }, providerAgreement: 'approved' },
+      customerAgreement: { acceptance: 'accepted', providerAgreement: 'approved' },
       engines: { chrome: { status: 'decided_at_submission', reasons: [] }, playwright: { status: 'unavailable', reasons: ['browser_login_disabled'] } },
     };
     serve({

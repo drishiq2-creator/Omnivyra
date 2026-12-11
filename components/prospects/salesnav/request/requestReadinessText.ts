@@ -10,6 +10,7 @@ export type RequestBlockerCode =
   | 'identity_unreadable' | 'account_not_connected' | 'member_not_owned' | 'identity_mismatch'
   | 'free_linkedin_account' | 'subscription_expired' | 'subscription_unreadable' | 'subscription_unverified'
   | 'integration_unreadable' | 'integration_not_enabled' | 'integration_suspended' | 'notice_not_accepted' | 'notice_not_final'
+  | 'integration_agreement_unavailable'
   | 'consent_withdrawn' | 'agreement_superseded' | 'agreement_unreadable' | 'agreement_pending'
   | 'provider_authorisation_pending' | 'chrome_session_revoked' | 'no_execution_engine'
   | 'allowance_unreadable' | 'allowance_exhausted' | 'allowance_refused';
@@ -47,6 +48,7 @@ export const BLOCKER_TEXT: Readonly<Record<RequestBlockerCode, BlockerText>> = O
   integration_unreadable: { why: "We couldn't check whether Sales Navigator is switched on for your company.", next: 'Press "Check again" in a moment.', owner: 'omnivyra' },
   integration_not_enabled: { why: 'Sales Navigator extraction is not switched on for your company.', next: 'Ask Omnivyra to switch it on for your company.', owner: 'omnivyra' },
   integration_suspended: { why: 'Sales Navigator extraction is suspended for your company.', next: 'Contact Omnivyra support.', owner: 'omnivyra' },
+  integration_agreement_unavailable: { why: 'Sales Navigator is not available for your company yet: the agreement it needs is not in place on Omnivyra\'s side.', next: 'No action is needed from you. Omnivyra resolves it.', owner: 'omnivyra' },
   notice_not_final: { why: "The Sales Navigator agreement is still awaiting Omnivyra's legal approval, so it cannot be relied on yet.", next: 'No action is needed from you. Omnivyra publishes the final agreement after its legal review.', owner: 'omnivyra' },
   notice_not_accepted: { why: 'Your company has not accepted the Sales Navigator agreement at its current version.', next: 'A Company Admin reads and accepts the Sales Navigator agreement in Sales Navigator settings.', owner: 'you' },
   consent_withdrawn: { why: "Your company's agreement for Sales Navigator was withdrawn, so nothing can be read.", next: 'A company administrator can review and accept the agreement again.', owner: 'company_admin' },

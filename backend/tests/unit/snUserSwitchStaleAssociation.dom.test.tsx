@@ -43,7 +43,7 @@ const SHA = 'c'.repeat(64);
 
 const CLEARED_READINESS = {
   providerAuthorisation: { extension: true, playwright: false },
-  customerAgreement: { notice: { wordingStatus: 'final', accepted: true }, providerAgreement: 'approved' },
+  customerAgreement: { acceptance: 'accepted', providerAgreement: 'approved' },
   engines: { chrome: { status: 'decided_at_submission', reasons: [] }, playwright: { status: 'unavailable', reasons: ['legal_not_cleared'] } },
 };
 const setupOk = {

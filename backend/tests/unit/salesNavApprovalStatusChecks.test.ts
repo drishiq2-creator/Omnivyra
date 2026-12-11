@@ -58,18 +58,17 @@ describe('(a) the LinkedIn notice must be FINAL to be acknowledged', () => {
     expect(record).toHaveBeenCalledWith(expect.objectContaining({ metadata: { text_sha256: SALESNAV_RESTRICTION_ACK.textSha256, wording_status: status } }));
   });
 
-  it('POST /ack: a Company Admin acknowledging the placeholder notice -> 409 NOTICE_NOT_FINAL (the REAL recorder), nothing written', async () => {
-    const record = jest.fn(async () => ({}) as never);
+  // SN switch-on P2 commit 2 (CT D1) - NAMED CONTRACT CHANGE: POST /ack is retired. Was 409 NOTICE_NOT_FINAL (the route
+  // reached the real recorder, which refused the placeholder); now the route answers 410 before any recorder.
+  it('POST /ack: a Company Admin acknowledging the placeholder notice -> 410 ACK_REPLACED_BY_AGREEMENT, nothing written', async () => {
     const deps: SalesNavUiDeps = {
       requireTenant: (async () => ({ userId: ADMIN_ID })) as never,
       userCompanyRole: async () => ({ role: 'COMPANY_ADMIN' as never, userId: ADMIN_ID }),
       legalCleared: () => true,
-      recordAck: (c, i) => recordSalesNavAck(c, i, { record }),
     };
     const res = resFor();
     await ackHandler(reqFor(shown), res, deps);
-    expect([res._status, res._json]).toEqual([409, { error: 'NOTICE_NOT_FINAL' }]);
-    expect(record).not.toHaveBeenCalled();
+    expect([res._status, res._json]).toEqual([410, { error: 'ACK_REPLACED_BY_AGREEMENT' }]);
   });
 });
 

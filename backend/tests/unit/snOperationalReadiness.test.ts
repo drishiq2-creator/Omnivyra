@@ -22,7 +22,7 @@ const stopSetup = {
     gate: { allowed: false, reason: 'legal_not_cleared' }, bound: false,
     readiness: {
       providerAuthorisation: { extension: false, playwright: false },
-      customerAgreement: { notice: { wordingStatus: 'placeholder', accepted: false }, providerAgreement: 'draft' },
+      customerAgreement: { acceptance: 'not_evaluated', providerAgreement: 'draft' },
       engines: { chrome: { status: 'unavailable', reasons: ['legal_not_cleared'] }, playwright: { status: 'unavailable', reasons: ['legal_not_cleared'] } },
     },
   },
@@ -34,7 +34,7 @@ const okSetup = {
     gate: { allowed: true, reason: 'cleared' }, bound: true,
     readiness: {
       providerAuthorisation: { extension: true, playwright: false },
-      customerAgreement: { notice: { wordingStatus: 'final', accepted: true }, providerAgreement: 'approved' },
+      customerAgreement: { acceptance: 'accepted', providerAgreement: 'approved' },
       engines: { chrome: { status: 'decided_at_submission', reasons: [] }, playwright: { status: 'unavailable', reasons: ['browser_login_disabled'] } },
     },
   },

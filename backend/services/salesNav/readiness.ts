@@ -40,8 +40,12 @@ export interface SalesNavReadiness {
   /** Has Omnivyra authorised Sales Navigator use per route (the legal switches)? */
   readonly providerAuthorisation: { readonly extension: boolean; readonly playwright: boolean };
   readonly customerAgreement: {
-    /** The LinkedIn notice's wording status ('placeholder' until counsel) and whether this company accepted it. */
-    readonly notice: { readonly wordingStatus: string; readonly accepted: boolean | null };
+    /**
+     * P2 (CT D1 + G C2): this company's acceptance of the SN agreement, as the extension route gate decided it (gate.ts
+     * step 4) - 'not_evaluated' when the gate closed BEFORE the agreement step (legal switch / flags / a draft text);
+     * 'unreadable' is "couldn't check", never "not accepted". (Was the retired LinkedIn notice acknowledgement.)
+     */
+    readonly acceptance: SalesNavAgreementAcceptance;
     /** The TPIG Sales Navigator integration agreement text, as registered in the repository. */
     readonly providerAgreement: 'approved' | 'draft' | 'unavailable';
   };
@@ -51,8 +55,17 @@ export interface SalesNavReadiness {
 export interface SalesNavReadinessInput {
   /** The extension route gate (salesNavRouteGate for transport 'extension'), or null when it was not evaluated. */
   readonly extensionGate: SalesNavGateDecision | null;
-  readonly noticeWordingStatus: string;
-  readonly noticeAccepted: boolean | null;
+}
+
+export type SalesNavAgreementAcceptance = 'accepted' | 'not_accepted' | 'unreadable' | 'not_evaluated';
+/** P2: the company's SN agreement acceptance as the gate decided it (one classifier: contract.salesNavAgreementGateClass). */
+export function agreementAcceptanceFromGate(gate: SalesNavGateDecision | null): SalesNavAgreementAcceptance {
+  if (!gate) return 'unreadable';
+  if (gate.allowed === true) return 'accepted';
+  const c = salesNavAgreementGateClass(String(gate.reason ?? ''));
+  if (c === 'not_accepted' || c === 'changed') return 'not_accepted';
+  if (c === 'unreadable') return 'unreadable';
+  return 'not_evaluated';
 }
 
 export interface SalesNavReadinessDeps {
@@ -84,6 +97,9 @@ function gateReasons(gate: SalesNavGateDecision | null): SalesNavReadinessReason
   // P2 (CT D1): the SN agreement - accepting it (again) is the customer's action; unreadable / Omnivyra's -> not checked
   const agreement = salesNavAgreementGateClass(r);
   if (agreement === 'not_accepted' || agreement === 'changed') return ['notice_not_accepted'];
+  // G S3: a DECIDED refusal that is Omnivyra's (provider_mismatch, draft_agreement, agreement_unavailable, tenant /
+  // provider unresolved, not_evaluated) is named as Omnivyra's - never "couldn't check"
+  if (agreement === 'unavailable') return ['provider_agreement_unavailable'];
   return ['gate_not_checked'];                         // flag_unreadable / tpig_agreement:unreadable / anything unknown
 }
 
@@ -118,7 +134,7 @@ export function buildSalesNavReadiness(input: SalesNavReadinessInput, deps: Sale
   return {
     providerAuthorisation: { extension: extensionLegal, playwright: playwrightLegal },
     customerAgreement: {
-      notice: { wordingStatus: input.noticeWordingStatus, accepted: input.noticeAccepted },
+      acceptance: agreementAcceptanceFromGate(input.extensionGate),
       providerAgreement: agreement,
     },
     engines: { chrome: engine(chrome), playwright: engine(playwright) },

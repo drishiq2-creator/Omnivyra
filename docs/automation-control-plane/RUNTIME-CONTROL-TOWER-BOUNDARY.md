@@ -144,10 +144,11 @@ These items are honest gaps, not done work. The fact that an interface exists do
      worker job drives a Sales Navigator run). Wiring "available" without that consumer would route runs nowhere.
      This is an engineering gap (a worker consumer under the existing queue/registry), plus the soak plan.
    - `rpa_sessions` encryption (20270315000010) is not applied.
-5. **The acknowledgement is recorded for the extension only.** The page records the LinkedIn notice for
-   `transport: 'extension'`, a fixed value. The rpa gate needs its own acknowledgement, so once Playwright becomes
-   eligible, that gate would refuse with `ack_missing` until the page records an rpa acknowledgement too. Recording
-   one is blocked anyway: `/ack` refuses while that transport's legal switch is closed.
+5. **Resolved by SN switch-on P2 (2026-12-11).** The per-transport LinkedIn-notice acknowledgement is retired:
+   `POST /api/salesnav/ack` answers 410 `ACK_REPLACED_BY_AGREEMENT` and the route gate no longer reads it. Its steps
+   3-4 are the SN agreement - approved in the catalogue, then the company's acceptance (one acceptance, company-wide,
+   every transport). The rpa gate therefore needs no acknowledgement of its own. (Was: the page recorded the notice
+   for `transport: 'extension'` only, so an eligible Playwright gate would have refused with `ack_missing`.)
 6. **The workflow step exists but nothing enqueues it, and the domain runtime is not active in Production** (section 2.1). The orchestration event is written. Nothing consumes
    it yet.
 7. **No production read was made.** Every statement about tables is from the repo's migrations and code.

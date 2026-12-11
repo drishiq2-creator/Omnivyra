@@ -454,7 +454,7 @@ export interface SalesNavGateDecision { readonly allowed: boolean; readonly reas
  * SN switch-on P2 (CT D1 2026-12-11): the route gate's agreement reasons are 'tpig_agreement:<TPIG state>' (gate.ts
  * step 4). ONE classifier for every consumer, so the customer meaning cannot drift between screens:
  *   not_accepted  required / withdrawn                              -> a Company Admin accepts the SN agreement
- *   changed       superseded / text_changed / scope_not_accepted    -> a Company Admin accepts it again
+ *   changed       superseded / text_changed / scope_not_accepted / transition_grace -> a Company Admin accepts it again
  *   unreadable    unreadable                                         -> "we couldn't check - try again" (NEVER "accept")
  *   unavailable   anything else (tenant/provider unresolved, provider_mismatch, agreement_unavailable, draft_agreement,
  *                 not_evaluated, unknown)                            -> Omnivyra's to fix (NEVER "accept")
@@ -466,7 +466,8 @@ export function salesNavAgreementGateClass(reason: unknown): SalesNavAgreementGa
   const state = reason.slice('tpig_agreement:'.length);
   if (state === 'unreadable') return 'unreadable';
   if (state === 'required' || state === 'withdrawn') return 'not_accepted';
-  if (state === 'superseded' || state === 'text_changed' || state === 'scope_not_accepted') return 'changed';
+  // transition_grace (G S2): a newer version awaits acceptance - the gate never opens on grace, the admin accepts again
+  if (state === 'superseded' || state === 'text_changed' || state === 'scope_not_accepted' || state === 'transition_grace') return 'changed';
   return 'unavailable';
 }
 

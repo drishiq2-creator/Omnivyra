@@ -45,7 +45,7 @@ const json = (status: number, body: unknown) => ({ ok: status >= 200 && status <
 
 const STOP_READINESS = {
   providerAuthorisation: { extension: false, playwright: false },
-  customerAgreement: { notice: { wordingStatus: 'placeholder', accepted: false }, providerAgreement: 'draft' },
+  customerAgreement: { acceptance: 'not_evaluated', providerAgreement: 'draft' },
   engines: {
     chrome: { status: 'unavailable', reasons: ['legal_not_cleared', 'governance_off'] },
     playwright: { status: 'unavailable', reasons: ['legal_not_cleared', 'browser_login_disabled'] },

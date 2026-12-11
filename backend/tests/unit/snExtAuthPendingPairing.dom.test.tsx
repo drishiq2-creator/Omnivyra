@@ -31,7 +31,7 @@ const { buildOnboardingSteps } = require('../../../components/prospects/salesnav
 const COMPANY = '11111111-2222-4333-8444-555555555555';
 const STOP_READINESS = {
   providerAuthorisation: { extension: false, playwright: false },
-  customerAgreement: { notice: { wordingStatus: 'placeholder', accepted: false }, providerAgreement: 'draft' },
+  customerAgreement: { acceptance: 'not_evaluated', providerAgreement: 'draft' },
   engines: {
     chrome: { status: 'unavailable', reasons: ['legal_not_cleared'] },
     playwright: { status: 'unavailable', reasons: ['legal_not_cleared'] },

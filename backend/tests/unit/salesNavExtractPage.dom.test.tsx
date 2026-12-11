@@ -6,7 +6,7 @@
  * itself; Extract starts the run and the page then follows it, with Cancel; the route refusals read as plain words.
  */
 import React from 'react';
-import { fireEvent, render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import { closedEligibility, OPEN_ELIGIBILITY } from '../helpers/salesNavEligibilityFixture';
 
@@ -46,27 +46,28 @@ const RUN = { runId: 'run-1', transport: 'extension', urlKind: 'lead_list', stat
 beforeEach(() => mockApiFetch.mockReset());
 
 describe('SalesNavExtract', () => {
-  // Follow-up 2026-12-06: the notice is read and accepted in the settings page's Customer agreement section (the
-  // exact text, the checkbox, the SHOWN version + hash: snuxSettingsSalesNavPins.dom.test.tsx). Here it is a named
-  // prerequisite with a link, and nothing is posted.
-  it('the LinkedIn notice is named with a link to #sn-customer-agreement; no text, checkbox or Accept; nothing is posted', async () => {
-    mockApiFetch.mockResolvedValueOnce(json(200, setup({ acked: false, gate: { allowed: false, reason: 'ack_missing' } })));
+  // SN switch-on P2 commit 2 (CT D1 2026-12-11) - NAMED CONTRACT CHANGE: the LinkedIn notice block is retired; the SN
+  // agreement (gate step 4) is named in the gate-closed section with a link to #sn-customer-agreement. Nothing posted.
+  it('agreement not accepted: named in the gate section with a link to #sn-customer-agreement; no notice, checkbox or Accept; nothing posted', async () => {
+    mockApiFetch.mockResolvedValueOnce(json(200, setup({ acked: false, gate: { allowed: false, reason: 'tpig_agreement:required' } })));
     render(<SalesNavExtract companyId={COMPANY} />);
-    const needed = await screen.findByTestId('ack-needed');
-    expect(needed).toHaveTextContent('has not been accepted');
-    expect(screen.getByTestId('ack-settings-link')).toHaveAttribute('href', '/settings/integrations/sales-navigator#sn-customer-agreement');
+    const closed = await screen.findByTestId('gate-closed');
+    expect(closed).toHaveTextContent('has not accepted the Sales Navigator agreement');
+    expect(screen.getByTestId('agreement-settings-link')).toHaveAttribute('href', '/settings/integrations/sales-navigator#sn-customer-agreement');
+    expect(screen.queryByTestId('ack-needed')).toBeNull();
     expect(screen.queryByTestId('ack-text')).toBeNull();
     expect(screen.queryByRole('checkbox')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Accept' })).toBeNull();
     expect(mockApiFetch.mock.calls.some(([u]) => String(u).startsWith('/api/salesnav/ack'))).toBe(false);
   });
 
-  it('an UNREADABLE ack state says "couldn\'t check" and offers NO accept button - never "not accepted"', async () => {
-    mockApiFetch.mockResolvedValueOnce(json(200, setup({ acked: null })));
+  it('an UNREADABLE agreement says "couldn\'t check" and offers NO accept button - never "not accepted"', async () => {
+    mockApiFetch.mockResolvedValueOnce(json(200, setup({ gate: { allowed: false, reason: 'tpig_agreement:unreadable' } })));
     render(<SalesNavExtract companyId={COMPANY} />);
-    expect(await screen.findByText(/couldn't check whether you've already accepted/)).toBeInTheDocument();
+    // the gate section names it (the same sentence is also listed among the unmet prerequisites by the submit form)
+    expect(within(await screen.findByTestId('gate-closed')).getByText(/couldn't check your company's Sales Navigator agreement/)).toBeInTheDocument();
     expect(screen.queryByRole('button', { name: 'Accept' })).toBeNull();
-    expect(screen.getByTestId('ack-settings-link')).toHaveAttribute('href', '/settings/integrations/sales-navigator#sn-customer-agreement');
+    expect(screen.getByTestId('agreement-settings-link')).toHaveAttribute('href', '/settings/integrations/sales-navigator#sn-customer-agreement');
   });
 
   it('a closed gate (acked) explains itself; Extract is shown DISABLED with the gate as an unmet prerequisite; nothing is posted', async () => {

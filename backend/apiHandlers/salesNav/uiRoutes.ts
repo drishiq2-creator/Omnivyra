@@ -1,9 +1,10 @@
 /**
  * Sales Navigator ROUTE CONTRACT v0.3 - GROUP A: the routes the Omnivyra web app calls (browser session).
  *
- *   GET  /api/salesnav/setup?companyId=&transport=   the ack text, whether it is acked, the gate, whether bound, and
- *                                                    (round 32) `eligibility`: the account signals + request readiness
- *   POST /api/salesnav/ack?companyId=                { transport, shownVersion, shownTextSha256 }
+ *   GET  /api/salesnav/setup?companyId=&transport=   the gate, whether bound, readiness (incl. the SN agreement acceptance
+ *                                                    as the gate decided it), and (round 32) `eligibility`: the account
+ *                                                    signals + request readiness. (P2: no ack text / acked any more.)
+ *   POST /api/salesnav/ack?companyId=                RETIRED (P2, CT D1): 410 ACK_REPLACED_BY_AGREEMENT, nothing recorded
  *   POST /api/salesnav/runs?companyId=               { url }  (DEPRECATED)       start a run THROUGH the Control Tower:
  *                                                    the body's `transport` is IGNORED (fifth review finding 1);
  *                                                    successor: POST /api/salesnav/extractions
@@ -31,11 +32,8 @@ import { SALESNAV_TRANSPORTS, type SalesNavTransport } from '../../services/sale
 import { SALESNAV_LEGAL_STOP_BODY, salesNavLegalCleared, salesNavRouteGate } from '../../services/salesNav/gate';
 import { buildSalesNavReadiness, type SalesNavReadinessDeps } from '../../services/salesNav/readiness';
 import { readSalesNavEligibility, type EligibilityReadDeps } from '../../services/salesNav/accountEligibilityRead';
-import { resolveAllowanceActor, type AllowanceActorDeps } from '../../services/salesNav/allowanceActor';
+import type { AllowanceActorDeps } from '../../services/salesNav/allowanceActor';
 import { activeExtensionBinding, storeDepsFor, type ExtensionMemberBindingPort } from '../../services/salesNav/memberBinding';
-import {
-  ackCoversCurrentText, readLatestSalesNavAck, recordSalesNavAck, SALESNAV_RESTRICTION_ACK, SalesNavAckRefused,
-} from '../../services/salesNav/restrictionAck';
 import {
   closeSalesNavRun, listUserRuns, loadRun, loadRunSubmission, toRunStatusView, type SalesNavStoreDeps,
 } from '../../services/salesNav/store';
@@ -43,12 +41,10 @@ import {
 export interface SalesNavUiDeps extends AllowanceActorDeps {
   readonly requireTenant?: typeof requireTenantAccess;
   readonly gate?: typeof salesNavRouteGate;
-  /** Round 30: the legal switch for /ack (default: the strict env read). Tests only. */
+  /** Round 30: the legal switch (default: the strict env read). Tests only. (P2: /ack no longer reads it - 410.) */
   readonly legalCleared?: typeof salesNavLegalCleared;
-  readonly readAck?: typeof readLatestSalesNavAck;
   /** 2026-12-01 readiness (GET /setup): the switches / TPIG / login-block reads. Tests only. */
   readonly readiness?: SalesNavReadinessDeps;
-  readonly recordAck?: typeof recordSalesNavAck;
   readonly binding?: ExtensionMemberBindingPort;
   readonly store?: SalesNavStoreDeps;
   readonly now?: () => Date;
@@ -99,28 +95,16 @@ export async function setupHandler(req: NextApiRequest, res: NextApiResponse, de
   if (!isTransport(transport)) return res.status(400).json({ error: 'TRANSPORT_INVALID' });
   const ctx = { organizationId: String(companyId), initiatedBy: tenant.userId };
   const store = routedStore(deps);
-  const latest = await (deps.readAck ?? readLatestSalesNavAck)(ctx.organizationId, transport);
+  // P2 (CT D1 + G C2): the retired restriction acknowledgement is no longer read - the gate decides the SN agreement
   const gate = await (deps.gate ?? salesNavRouteGate)(ctx, transport);
   const member = await store.memberFor!(ctx.organizationId, tenant.userId, transport);
-  const acked = latest === 'unreadable' ? null : ackCoversCurrentText(latest);
   // 2026-12-01: what is and is not ready, per capability - no extra read, nothing switched; never "available"
-  const readiness = buildSalesNavReadiness({
-    extensionGate: transport === 'extension' ? gate : null,
-    noticeWordingStatus: SALESNAV_RESTRICTION_ACK.status,
-    noticeAccepted: acked,
-  }, deps.readiness);
+  const readiness = buildSalesNavReadiness({ extensionGate: transport === 'extension' ? gate : null }, deps.readiness);
   // round 32: the account signals + the saved-list request readiness for THIS user (no member id, no session ref)
   const eligibility = await readSalesNavEligibility({ organizationId: ctx.organizationId, userId: tenant.userId }, eligibilityDeps(deps, store));
   return res.status(200).json({
     transport,
-    ack: {
-      version: SALESNAV_RESTRICTION_ACK.version,
-      textSha256: SALESNAV_RESTRICTION_ACK.textSha256,
-      text: SALESNAV_RESTRICTION_ACK.text,
-      status: SALESNAV_RESTRICTION_ACK.status,
-    },
-    // null = the ledger / binding could not be read: the UI must say so, never show "not acked" / "not bound"
-    acked,
+    // null = the binding could not be read: the UI must say so, never show "not bound"
     gate,
     bound: member === 'unreadable' ? null : member !== null,
     readiness,
@@ -135,42 +119,11 @@ export async function ackHandler(req: NextApiRequest, res: NextApiResponse, deps
   // ROUTE-AUTH-001: the primitive is INVOKED directly (provenance-checked by check-route-auth); deps only for tests
   const tenant = deps.requireTenant ? await deps.requireTenant(req, res, companyId) : await requireTenantAccess(req, res, companyId);
   if (!tenant) return;
-  // SN B1 (owner brief 2026-12-08 §2/§3/§6): the acknowledgement is recorded COMPANY-WIDE, so only the Company Admin of
-  // THIS company records it. G B-1 (ea6cfb516): a platform Super Admin is REFUSED - it has no routine company-level role
-  // and requireTenantAccess lets it in without membership; the allocation convention does not extend to agreements.
-  // The role comes from the session (allowanceActor -> rbacService.getUserCompanyRole), never the request. After the
-  // tenant check (a non-member learns nothing), BEFORE the legal stop and the write. 401 / 503 come from the resolver.
-  const actor = await resolveAllowanceActor(req, res, { organizationId: String(companyId) }, deps);
-  if (!actor) return;
-  if (actor.role !== 'company_admin' || actor.organizationId !== String(companyId)) {
-    return res.status(403).json({ error: 'COMPANY_ADMIN_REQUIRED' });
-  }
-  const b = body(req);
-  if (!isTransport(b.transport)) return res.status(400).json({ error: 'TRANSPORT_INVALID' });
-  if (typeof b.shownVersion !== 'string' || typeof b.shownTextSha256 !== 'string') {
-    return res.status(400).json({ error: 'SHOWN_TEXT_REQUIRED' });
-  }
-  // Round 30 / P0-1 (closes K18): no acknowledgement is RECORDED while the transport is legally stopped. After the
-  // tenant check (a non-member learns nothing) and before the write. Fail closed: only the exact 'true' clears, and
-  // an unreadable switch refuses. The fixed legal-stop body carries no ack, binding or tenant state.
-  let cleared = false;
-  try { cleared = (deps.legalCleared ?? salesNavLegalCleared)(b.transport) === true; } catch { cleared = false; }
-  if (!cleared) return res.status(403).json({ ...SALESNAV_LEGAL_STOP_BODY });
-  try {
-    const out = await (deps.recordAck ?? recordSalesNavAck)(
-      { organizationId: String(companyId), initiatedBy: tenant.userId },
-      { transport: b.transport, shownVersion: b.shownVersion, shownTextSha256: b.shownTextSha256 },
-    );
-    return res.status(200).json(out);
-  } catch (e) {
-    if (e instanceof SalesNavAckRefused) {
-      if (e.code === 'stale_text') return res.status(409).json({ error: 'ACK_TEXT_STALE' });
-      if (e.code === 'notice_not_final') return res.status(409).json({ error: 'NOTICE_NOT_FINAL' });
-      if (e.code === 'no_user') return res.status(401).json({ error: 'NO_USER' });
-      return res.status(503).json({ error: 'ACK_WRITE_FAILED' });
-    }
-    return res.status(503).json({ error: 'ACK_WRITE_FAILED' });
-  }
+  // SN switch-on P2 (CT D1 2026-12-11): the LinkedIn-restriction acknowledgement is RETIRED - the SN agreement (TPIG
+  // acceptance) is the one acceptance the gate needs. Nothing is recorded any more, for any caller who passes the tenant
+  // check (a non-member still learns nothing: the tenant refusal above comes first). Rows already in the 073 ledger are
+  // untouched.
+  return res.status(410).json({ error: 'ACK_REPLACED_BY_AGREEMENT' });
 }
 
 // -- POST /runs (DEPRECATED) -------------------------------------------------------------------------------------

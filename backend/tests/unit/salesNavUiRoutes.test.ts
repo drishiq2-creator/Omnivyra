@@ -8,7 +8,13 @@ import {
   ackHandler, cancelRunSessionHandler, resumeRunHandler, runStatusHandler, setupHandler, startRunHandler,
   type SalesNavUiDeps,
 } from '../../apiHandlers/salesNav/uiRoutes';
-import { recordSalesNavAck, SALESNAV_RESTRICTION_ACK } from '../../services/salesNav/restrictionAck';
+import { SALESNAV_RESTRICTION_ACK } from '../../services/salesNav/restrictionAck';
+// P2 commit 2: the REAL recorder is spied on - the retired /ack must never reach it
+const mockRecordAck = jest.fn();
+jest.mock('../../services/salesNav/restrictionAck', () => ({
+  ...jest.requireActual('../../services/salesNav/restrictionAck'),
+  recordSalesNavAck: (...a: unknown[]) => mockRecordAck(...a),
+}));
 import { bindSalesNavMember } from '../../services/salesNav/store';
 import { fakeDb } from '../helpers/salesNavFakeDb';
 import { leaseRpc } from '../helpers/salesNavLeaseFake';
@@ -38,9 +44,8 @@ function deps(db = fakeDb(), over: Partial<SalesNavUiDeps> = {}): SalesNavUiDeps
     gate: gateOpen,
     // Round 30: these tests exercise the CLEARED path; the legal stop itself is r30SalesNavLegalStop.test.ts.
     legalCleared: () => true,
-    // SN B1: /ack is Company Admin only (salesNavAckAdminOnly.test.ts); the session user here is the company's admin
+    // the session user here is the company's admin (P2: /ack is retired - 410 - and /setup reads no ack ledger)
     userCompanyRole: async () => ({ role: 'COMPANY_ADMIN' as never, userId: '00000000-0000-4000-8000-0000000000ad' }),
-    readAck: async () => ({ consent_version: SALESNAV_RESTRICTION_ACK.version, granted_by: USER, granted_at: 'x' }),
     store: { table: db.table, rpc: leaseRpc(db, null, () => NOW) as never, now: () => NOW },
     now: () => NOW,
     // fifth review finding 1: POST /runs and resume go through the Control Tower. Its ports, stubbed for this unit
@@ -72,27 +77,29 @@ describe('methods', () => {
 });
 
 describe('GET /setup', () => {
-  it('returns the CURRENT ack text + hash, acked, the gate and bound - never the member id', async () => {
+  // SN switch-on P2 commit 2 (CT D1 + G C2) - NAMED CONTRACT CHANGE: /setup no longer reads or returns the retired
+  // notice acknowledgement (no ack text, no acked); the agreement acceptance is readiness.customerAgreement.acceptance.
+  it('returns the gate, bound and readiness (incl. the agreement acceptance) - no ack / acked, never the member id', async () => {
     const db = await boundDb();
     const { req, res } = call('GET', { companyId: ORG, transport: 'extension' });
     await setupHandler(req, res, deps(db));
     expect(res._status).toBe(200);
-    expect(res._json).toMatchObject({
-      transport: 'extension', acked: true, bound: true, gate: { allowed: true },
-      ack: { version: SALESNAV_RESTRICTION_ACK.version, textSha256: SALESNAV_RESTRICTION_ACK.textSha256, status: 'placeholder' },
-    });
+    expect(res._json).toMatchObject({ transport: 'extension', bound: true, gate: { allowed: true } });
+    expect(res._json).not.toHaveProperty('ack');
+    expect(res._json).not.toHaveProperty('acked');
+    expect(res._json.readiness.customerAgreement.acceptance).toBe('accepted');
     expect(JSON.stringify(res._json)).not.toContain(M1);
   });
-  it('an UNREADABLE ack ledger is acked: null (never false), and an unreadable binding is bound: null', async () => {
+  it('an unreadable binding is bound: null (never false)', async () => {
     const db = fakeDb({ failTable: 'salesnav_member_bindings' });
     const { req, res } = call('GET', { companyId: ORG });
-    await setupHandler(req, res, deps(db, { readAck: async () => 'unreadable' as const }));
-    expect(res._json).toMatchObject({ acked: null, bound: null });
+    await setupHandler(req, res, deps(db));
+    expect(res._json).toMatchObject({ bound: null });
   });
-  it('control: no ack and no binding read as false / false', async () => {
+  it('control: no binding reads as false', async () => {
     const { req, res } = call('GET', { companyId: ORG });
-    await setupHandler(req, res, deps(fakeDb(), { readAck: async () => null }));
-    expect(res._json).toMatchObject({ acked: false, bound: false });
+    await setupHandler(req, res, deps(fakeDb()));
+    expect(res._json).toMatchObject({ bound: false });
   });
   it('an unknown transport -> 400', async () => {
     const { req, res } = call('GET', { companyId: ORG, transport: 'carrier_pigeon' });
@@ -107,35 +114,22 @@ describe('GET /setup', () => {
   });
 });
 
-describe('POST /ack', () => {
+// SN switch-on P2 commit 2 (CT D1) - NAMED CONTRACT CHANGE: POST /ack is RETIRED. Was: records the shown text (200),
+// stale text 409, failed write 503, bad body 400. Now every authenticated member's request is 410 and nothing is written.
+describe('POST /ack (retired)', () => {
   const shown = { transport: 'extension', shownVersion: SALESNAV_RESTRICTION_ACK.version, shownTextSha256: SALESNAV_RESTRICTION_ACK.textSha256 };
-  it('records the SHOWN text for the session user -> 200', async () => {
-    const recordAck = jest.fn(async () => ({ acceptedVersion: SALESNAV_RESTRICTION_ACK.version }));
-    const { req, res } = call('POST', { companyId: ORG }, { ...shown, organizationId: 'org-evil', userId: 'someone-else' });
-    await ackHandler(req, res, deps(fakeDb(), { recordAck: recordAck as never }));
-    expect(res._status).toBe(200);
-    expect(recordAck).toHaveBeenCalledWith({ organizationId: ORG, initiatedBy: USER }, expect.objectContaining({ transport: 'extension' }));
-  });
-  it('a stale text -> 409 ACK_TEXT_STALE (real recorder)', async () => {
-    const { req, res } = call('POST', { companyId: ORG }, { ...shown, shownVersion: 'old' });
-    // SN B1: the real recorder refuses a non-final notice first; the stale-text check runs on a FINAL one (TEST ONLY)
-    const record = jest.fn();
-    await ackHandler(req, res, deps(fakeDb(), { recordAck: (c, i) => recordSalesNavAck(c, i, { record: record as never, notice: { ...SALESNAV_RESTRICTION_ACK, status: 'final' } }) }));
-    expect(record).not.toHaveBeenCalled();
-    expect(res._status).toBe(409);
-    expect(res._json.error).toBe('ACK_TEXT_STALE');
-  });
-  it('a failed write -> 503, never 200', async () => {
-    const { req, res } = call('POST', { companyId: ORG }, shown);
-    await ackHandler(req, res, deps(fakeDb(), { recordAck: (async () => { throw new Error('db'); }) as never }));
-    expect(res._status).toBe(503);
-  });
-  it('missing shown text / bad transport -> 400', async () => {
-    for (const b of [{ transport: 'extension' }, { ...shown, transport: 'x' }]) {
-      const { req, res } = call('POST', { companyId: ORG }, b);
-      await ackHandler(req, res, deps());
-      expect(res._status).toBe(400);
-    }
+  beforeEach(() => mockRecordAck.mockReset());
+  it.each([
+    ['the shown text', shown],
+    ['a stale text', { ...shown, shownVersion: 'old' }],
+    ['missing shown text', { transport: 'extension' }],
+    ['a bad transport', { ...shown, transport: 'x' }],
+  ])('%s -> 410 ACK_REPLACED_BY_AGREEMENT; nothing recorded', async (_l, b) => {
+    const { req, res } = call('POST', { companyId: ORG }, b);
+    await ackHandler(req, res, deps(fakeDb()));
+    expect(res._status).toBe(410);
+    expect(res._json).toEqual({ error: 'ACK_REPLACED_BY_AGREEMENT' });
+    expect(mockRecordAck).not.toHaveBeenCalled();
   });
 });
 

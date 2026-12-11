@@ -12,6 +12,8 @@ import { execFileSync } from 'child_process';
 import { salesNavAgreementGateClass } from '../../services/salesNav/contract';
 import { buildSalesNavReadiness } from '../../services/salesNav/readiness';
 import { integrationFromGate } from '../../services/salesNav/accountEligibilityRead';
+import { evaluateRequestReadiness } from '../../services/salesNav/accountEligibility';
+import { BLOCKER_TEXT } from '../../../components/prospects/salesnav/request/requestReadinessText';
 import { gateCategory } from '../../services/automationControlPlane/customerExecutionStatus';
 import { isUnreadableGovernanceReason } from '../../services/automationControlPlane/executionGovernance';
 import { gateMessage } from '../../../components/prospects/salesnav/SalesNavExtract';
@@ -38,7 +40,7 @@ describe('the shared classifier (contract.ts)', () => {
 describe('every consumer: unreadable is "try again", never "accept"', () => {
   const LEGAL = { SALESNAV_EXTENSION_LEGAL_CLEARED: 'true', TPIG_ENFORCEMENT_MODE: 'enforce', TPIG_ENFORCED_CATEGORIES: 'salesnav' };
   const readinessReasons = (reason: string) => buildSalesNavReadiness(
-    { extensionGate: { allowed: false, reason }, noticeWordingStatus: 'placeholder', noticeAccepted: null },
+    { extensionGate: { allowed: false, reason } },
     { env: LEGAL, providerAgreement: () => 'approved', rpaLoginDisabled: true },
   ).engines.chrome.reasons;
 
@@ -47,11 +49,29 @@ describe('every consumer: unreadable is "try again", never "accept"', () => {
     expect(readinessReasons(UNREADABLE)).not.toContain('notice_not_accepted');
     for (const r of [...NOT_ACCEPTED, ...CHANGED]) expect(readinessReasons(r)).toContain('notice_not_accepted');
     for (const r of OMNIVYRA) expect(readinessReasons(r)).not.toContain('notice_not_accepted');
+    // G S3 (status collapse): a DECIDED Omnivyra-owned refusal is Omnivyra's - never "couldn't check"
+    for (const r of OMNIVYRA) {
+      expect(readinessReasons(r)).toContain('provider_agreement_unavailable');
+      expect(readinessReasons(r)).not.toContain('gate_not_checked');
+    }
   });
   it('account eligibility (salesNav/accountEligibilityRead.ts)', () => {
     expect(integrationFromGate({ allowed: false, reason: UNREADABLE })).toBe('unreadable');
     for (const r of [...NOT_ACCEPTED, ...CHANGED]) expect(integrationFromGate({ allowed: false, reason: r })).toBe('notice_not_accepted');
     for (const r of OMNIVYRA) expect(integrationFromGate({ allowed: false, reason: r })).not.toBe('notice_not_accepted');
+    // G S3: never collapsed into 'unreadable' (which tells the customer "Check again" forever)
+    for (const r of OMNIVYRA) expect(integrationFromGate({ allowed: false, reason: r })).toBe('agreement_unavailable');
+  });
+  it('G S3: the request readiness blocker for an Omnivyra-owned agreement refusal is Omnivyra\'s, never "Check again"', () => {
+    const base = { omnivyraUser: 'present', companyMembership: 'active', linkedinOAuth: 'not_checked', providerIdentity: 'bound',
+      subscription: { state: 'verified', mechanism: 'm', verifiedAt: null, expiresAt: null }, chromeSession: 'ready', managedBrowserSession: 'login_disabled',
+      agreement: 'accepted', providerAuthorisation: { extension: true, playwright: false } };
+    const r = evaluateRequestReadiness({ ...base, integration: 'agreement_unavailable' } as never, { dailyLimit: 150, usedToday: 0, remaining: 150 });
+    expect(r.blockers).toContain('integration_agreement_unavailable');
+    expect(r.blockers).not.toContain('integration_unreadable');
+    const text = BLOCKER_TEXT.integration_agreement_unavailable;
+    expect(text.owner).toBe('omnivyra');
+    expect(`${text.why} ${text.next}`).not.toMatch(/check again|try again|accept/i);
   });
   it('customer execution status (automationControlPlane/customerExecutionStatus.ts)', () => {
     expect(gateCategory(UNREADABLE)).toBe('unreadable');
@@ -78,21 +98,30 @@ describe('every consumer: unreadable is "try again", never "accept"', () => {
 });
 
 describe('REPO-SCAN: no production consumer switches on the retired ack_* gate reasons', () => {
-  // the TRACKED production sources (git ls-files: fast, and never node_modules / build output)
-  const files = execFileSync('git', ['ls-files', '-z', '--', 'backend', 'components', 'pages', 'hooks', 'lib'], { cwd: ROOT, encoding: 'utf8' })
-    .split('\0').filter((p) => /\.(ts|tsx)$/.test(p) && !/\.test\.tsx?$/.test(p) && !/(^|\/)(tests|__tests__)\//.test(p))
-    .map((p) => path.join(ROOT, p));
+  // G N2: EVERY tracked source file (git ls-files: fast, never node_modules / build output) - .ts/.tsx/.js/.jsx/.mjs/.cjs
+  // anywhere in the repo (backend, components, pages, hooks, lib, utils, shared, scripts, ...) - minus tests and docs.
+  const RETIRED = /\back_(missing|text_changed|unreadable)\b/;
+  const rel = execFileSync('git', ['ls-files', '-z'], { cwd: ROOT, encoding: 'utf8' })
+    .split('\0')
+    .filter((p) => /\.(ts|tsx|js|jsx|mjs|cjs)$/.test(p))
+    .filter((p) => !/\.(test|spec)\.[cm]?[jt]sx?$/.test(p) && !/(^|\/)(tests|__tests__|docs|node_modules)\//.test(p));
 
-  it('the scan sees the consumers it must (control: the scenario exists)', () => {
-    const rel = files.map((f) => path.relative(ROOT, f).replace(/\\/g, '/'));
+  it('the scan sees the consumers it must, across the widened tree (control: the scenario exists)', () => {
     for (const must of ['backend/services/salesNav/readiness.ts', 'backend/services/salesNav/gate.ts',
       'components/prospects/salesnav/SalesNavExtract.tsx', 'backend/services/automationControlPlane/customerExecutionStatus.ts']) {
       expect(rel).toContain(must);
     }
+    expect(rel.some((p) => p.startsWith('scripts/'))).toBe(true);
+    expect(rel.some((p) => /\.(js|mjs|cjs)$/.test(p))).toBe(true);
   });
-  it('no production file mentions ack_missing / ack_text_changed / ack_unreadable', () => {
-    const hits = files.filter((f) => /\back_(missing|text_changed|unreadable)\b/.test(fs.readFileSync(f, 'utf8')))
-      .map((f) => path.relative(ROOT, f).replace(/\\/g, '/'));
+  it('G N1 CONTROL: the probe really matches a planted retired reason (and not a near-miss)', () => {
+    expect(RETIRED.test("if (r === 'ack_missing') return x;")).toBe(true);
+    expect(RETIRED.test('reason: "ack_text_changed"')).toBe(true);
+    expect(RETIRED.test('`ack_unreadable`')).toBe(true);
+    expect(RETIRED.test('track_missing ack_missings stack_unreadable')).toBe(false);
+  });
+  it('no production source file mentions ack_missing / ack_text_changed / ack_unreadable', () => {
+    const hits = rel.filter((p) => RETIRED.test(fs.readFileSync(path.join(ROOT, p), 'utf8')));
     expect(hits).toEqual([]);
   });
 });

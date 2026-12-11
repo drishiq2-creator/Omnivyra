@@ -1,12 +1,20 @@
 /**
  * SN B1 (owner brief 2026-12-08 §3/§6, gap analysis §2(b)): the LinkedIn notice acknowledgement is recorded
  * COMPANY-WIDE, so only a Company Admin OF THAT COMPANY may record it. G (ea6cfb516) B-1: a platform Super Admin has no
- * routine company-level role (brief §2/§3/§6) and is REFUSED - the allocation convention does not apply to agreements.
- * Ordinary users must not accept company-level notices.
+ * routine company-level role and is REFUSED.
  *
- * Order: tenant check -> admin check -> legal stop -> write. Each refusal asserts its scenario EXISTS first (the caller
- * passes the tenant check and the role lookup really answers a member role) and has an accepted control.
+ * SN switch-on P2 commit 2 (CT D1 2026-12-11) - NAMED CONTRACT CHANGE: the acknowledgement is RETIRED (POST /ack -> 410
+ * ACK_REPLACED_BY_AGREEMENT; the SN agreement, accepted through the TPIG flow, is the one acceptance). B1's guarantee -
+ * no ordinary member and no platform Super Admin records the company-wide notice - now holds for EVERY role, the Company
+ * Admin included: nothing is recorded by anyone. Was: member 403, Super Admin 403 COMPANY_ADMIN_REQUIRED, admin 200.
+ * Order kept: the tenant check still comes first (a non-member learns nothing). Each case asserts its scenario EXISTS
+ * (the caller passes the tenant check and the role lookup really answers that role).
  */
+const mockRecordAck = jest.fn();
+jest.mock('../../services/salesNav/restrictionAck', () => ({
+  ...jest.requireActual('../../services/salesNav/restrictionAck'),
+  recordSalesNavAck: (...a: unknown[]) => mockRecordAck(...a),
+}));
 import { ackHandler, type SalesNavUiDeps } from '../../apiHandlers/salesNav/uiRoutes';
 import { SALESNAV_RESTRICTION_ACK } from '../../services/salesNav/restrictionAck';
 
@@ -24,109 +32,49 @@ function call(body: unknown = { transport: 'extension', shownVersion: SALESNAV_R
 }
 
 function deps(userId: string, role: string | null, over: Partial<SalesNavUiDeps> = {}) {
-  const recordAck = jest.fn(async () => ({ acceptedVersion: SALESNAV_RESTRICTION_ACK.version }));
   const requireTenant = jest.fn(async () => ({ userId } as never));
   const userCompanyRole = jest.fn(async () => ({ role: role as never, userId }));
-  const d: SalesNavUiDeps = { requireTenant: requireTenant as never, userCompanyRole, legalCleared: () => true, recordAck: recordAck as never, ...over };
-  return { d, recordAck, requireTenant, userCompanyRole };
+  const d: SalesNavUiDeps = { requireTenant: requireTenant as never, userCompanyRole, legalCleared: () => true, ...over };
+  return { d, requireTenant, userCompanyRole };
 }
 
-describe('POST /api/salesnav/ack: Company Admin only', () => {
-  it('an ordinary member -> 403, NOTHING recorded', async () => {
-    const e = deps(MEMBER_ID, 'CONTENT_CREATOR');
-    // the scenario EXISTS: the member passes the tenant check and really holds a member role in this company
-    expect(await e.requireTenant()).toEqual({ userId: MEMBER_ID });
-    expect(await e.userCompanyRole()).toEqual({ role: 'CONTENT_CREATOR', userId: MEMBER_ID });
+beforeEach(() => mockRecordAck.mockReset());
+
+describe('POST /api/salesnav/ack is retired for EVERY role (nothing is recorded by anyone)', () => {
+  it.each([
+    ['an ordinary member', MEMBER_ID, 'CONTENT_CREATOR'],
+    ['a platform Super Admin (G B-1)', SUPER_ID, 'SUPER_ADMIN'],
+    ['the Company Admin (was the accepted control)', ADMIN_ID, 'COMPANY_ADMIN'],
+    ['a user with no role answer', MEMBER_ID, null],
+  ])('%s -> 410 ACK_REPLACED_BY_AGREEMENT, NOTHING recorded', async (_l, userId, role) => {
+    const e = deps(userId, role);
+    // the scenario EXISTS: the caller passes the tenant check and the role lookup answers that role
+    expect(await e.requireTenant()).toEqual({ userId });
+    expect(await e.userCompanyRole()).toEqual({ role, userId });
     const { req, res } = call();
     await ackHandler(req, res, e.d);
-    expect(res._status).toBe(403);
-    expect(res._json).toEqual({ error: 'ALLOWANCE_ADMIN_REQUIRED' });
-    expect(e.recordAck).not.toHaveBeenCalled();
+    expect(res._status).toBe(410);
+    expect(res._json).toEqual({ error: 'ACK_REPLACED_BY_AGREEMENT' });
+    expect(mockRecordAck).not.toHaveBeenCalled();
   });
-
-  it('a role in the request body is ignored (a member claiming COMPANY_ADMIN is still refused)', async () => {
-    const e = deps(MEMBER_ID, 'CONTENT_CREATOR');
-    const { req, res } = call({ transport: 'extension', shownVersion: SALESNAV_RESTRICTION_ACK.version, shownTextSha256: SALESNAV_RESTRICTION_ACK.textSha256, role: 'COMPANY_ADMIN' });
-    await ackHandler(req, res, e.d);
-    expect(res._status).toBe(403);
-    expect(e.recordAck).not.toHaveBeenCalled();
-  });
-
-  it('CONTROL: a Company Admin -> 200, recorded for the company by THAT admin', async () => {
-    const e = deps(ADMIN_ID, 'COMPANY_ADMIN');
-    const { req, res } = call();
-    await ackHandler(req, res, e.d);
-    expect(res._status).toBe(200);
-    expect(e.recordAck).toHaveBeenCalledTimes(1);
-    expect((e.recordAck.mock.calls[0] as unknown[])[0]).toEqual({ organizationId: ORG, initiatedBy: ADMIN_ID });
-  });
-
-  it('G B-1 RED-FIRST: a platform Super Admin -> 403 COMPANY_ADMIN_REQUIRED, NOTHING recorded (no routine company-level role)', async () => {
-    const e = deps(SUPER_ID, 'SUPER_ADMIN');
-    expect(await e.userCompanyRole()).toEqual({ role: 'SUPER_ADMIN', userId: SUPER_ID });   // the scenario exists
-    const { req, res } = call();
-    await ackHandler(req, res, e.d);
-    expect(res._status).toBe(403);
-    expect(res._json).toEqual({ error: 'COMPANY_ADMIN_REQUIRED' });
-    expect(e.recordAck).not.toHaveBeenCalled();
-  });
-
-  it('G B-1 probe P2 (adopted, inverted): a Super Admin with NO membership (TenantGuard bypass) -> 403 through the REAL recorder, no row written', async () => {
-    // eslint-disable-next-line @typescript-eslint/no-var-requires
-    const { recordSalesNavAck } = require('../../services/salesNav/restrictionAck');
-    const written: unknown[] = [];
-    const finalNotice = { version: SALESNAV_RESTRICTION_ACK.version, status: 'final', textSha256: SALESNAV_RESTRICTION_ACK.textSha256 };
-    const { req, res } = call({ transport: 'extension', shownVersion: finalNotice.version, shownTextSha256: finalNotice.textSha256 });
-    const recordAck = jest.fn((ctx: unknown, input: unknown) => recordSalesNavAck(ctx, input, {
-      notice: finalNotice, record: (async (row: unknown) => { written.push(row); return { id: 'x' }; }) as never,
-    }));
-    await ackHandler(req, res, {
-      // what requireTenantAccess returns for a platform Super Admin (TenantGuard.ts:257 bypass, no membership)
-      requireTenant: (async () => ({ userId: SUPER_ID, organizationId: ORG, role: null, bypass: true, isPlatformSuperAdmin: true })) as never,
-      userCompanyRole: async () => ({ role: 'SUPER_ADMIN' as never, userId: SUPER_ID }),
-      legalCleared: () => true,
-      recordAck: recordAck as never,
-    });
-    expect(res._status).toBe(403);
-    expect(recordAck).not.toHaveBeenCalled();
-    expect(written).toEqual([]);
-  });
-
-  it('the role lookup THROWS -> refused (503 ROLE_UNREADABLE), nothing recorded', async () => {
-    const e = deps(ADMIN_ID, 'COMPANY_ADMIN', { userCompanyRole: async () => { throw new Error('roles down'); } });
-    const { req, res } = call();
-    await ackHandler(req, res, e.d);
-    expect(res._status).toBe(503);
-    expect(res._json).toEqual({ error: 'ROLE_UNREADABLE' });
-    expect(e.recordAck).not.toHaveBeenCalled();
-  });
-
-  it('order: the tenant check answers first - the role is never read for a non-member', async () => {
-    const e = deps(MEMBER_ID, 'COMPANY_ADMIN', {
-      requireTenant: (async (_q: unknown, r: any) => { r.status(403).json({ error: 'COMPANY_ACCESS_DENIED' }); return null; }) as never,
-    });
-    const { req, res } = call();
-    await ackHandler(req, res, e.d);
-    expect(res._json).toEqual({ error: 'COMPANY_ACCESS_DENIED' });
-    expect(e.userCompanyRole).not.toHaveBeenCalled();
-    expect(e.recordAck).not.toHaveBeenCalled();
-  });
-
-  it('order: the admin check answers BEFORE the legal stop (a member under the stop gets the admin refusal)', async () => {
-    const e = deps(MEMBER_ID, 'CONTENT_CREATOR', { legalCleared: () => false });
-    const { req, res } = call();
-    await ackHandler(req, res, e.d);
-    expect(res._status).toBe(403);
-    expect(res._json).toEqual({ error: 'ALLOWANCE_ADMIN_REQUIRED' });
-    expect(e.recordAck).not.toHaveBeenCalled();
-  });
-
-  it('CONTROL: the legal stop still refuses a Company Admin when not cleared (fixed body, nothing recorded)', async () => {
+  it('the legal stop does not change it: a Company Admin with the switch closed -> 410, nothing recorded', async () => {
     const e = deps(ADMIN_ID, 'COMPANY_ADMIN', { legalCleared: () => false });
     const { req, res } = call();
     await ackHandler(req, res, e.d);
+    expect(res._status).toBe(410);
+    expect(mockRecordAck).not.toHaveBeenCalled();
+  });
+  it('the tenant check still comes FIRST: a non-member is refused by it (no 410, no role read, nothing recorded)', async () => {
+    const userCompanyRole = jest.fn();
+    const e = deps(MEMBER_ID, null, {
+      requireTenant: (async (_q: unknown, r: any) => { r.status(403).json({ error: 'NOT_A_MEMBER' }); return null; }) as never,
+      userCompanyRole: userCompanyRole as never,
+    });
+    const { req, res } = call();
+    await ackHandler(req, res, e.d);
     expect(res._status).toBe(403);
-    expect(res._json).toEqual({ error: 'GATE_CLOSED', reason: 'legal_not_cleared' });
-    expect(e.recordAck).not.toHaveBeenCalled();
+    expect(res._json).toEqual({ error: 'NOT_A_MEMBER' });
+    expect(userCompanyRole).not.toHaveBeenCalled();
+    expect(mockRecordAck).not.toHaveBeenCalled();
   });
 });

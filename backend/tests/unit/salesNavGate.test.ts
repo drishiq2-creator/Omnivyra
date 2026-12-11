@@ -22,6 +22,8 @@ const flagsOn = async () => ({ enabled: true, reason: 'on' }) as never;
 // snGateAgreement.test.ts.
 const decision = (state: string, allowed: boolean) => async () => ({
   allowed, state, providerKey: SALESNAV_TPIG_PROVIDER_KEY, agreementId: 'a', agreementVersion: 'v1', missingScopes: [],
+  // G S2 (P2c2): an allowed decision rests on a consent record (decideFromRows sets it); the gate requires one
+  consentRecordId: allowed ? 'cr-1' : null,
 }) as never;
 const open = {
   env: { [salesNavLegalSwitch('unipile')]: 'true' },

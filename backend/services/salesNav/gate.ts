@@ -60,6 +60,8 @@ export interface SalesNavGateDeps {
 }
 
 const UNREADABLE: SalesNavGateDecision = Object.freeze({ allowed: false, reason: 'tpig_agreement:unreadable' });
+/** G S2: the only decision states that open Sales Navigator (transition_grace is allowed but never opens SN). */
+const OPENING_STATES: ReadonlySet<string> = new Set(['current', 'current_immaterial_update']);
 
 export async function salesNavRouteGate(
   ctx: SalesNavCallerContext, transport: SalesNavTransport, deps: SalesNavGateDeps = {},
@@ -83,7 +85,8 @@ export async function salesNavRouteGate(
     catalogue = deps.catalogue ?? getAgreementCatalogue();
     const provider = resolveProvider(catalogue, SALESNAV_TPIG_PROVIDER_KEY);
     const agreement = provider ? resolveAgreement(catalogue, provider.agreementId) : null;
-    approved = !!agreement && agreement.status === 'approved';
+    // G S1 (P2c1 review): an APPROVED status on a PLACEHOLDER text is still not relied on
+    approved = !!agreement && agreement.status === 'approved' && agreement.placeholder !== true;
   } catch {
     return UNREADABLE;
   }
@@ -100,7 +103,17 @@ export async function salesNavRouteGate(
     return UNREADABLE;
   }
   if (!d || typeof d !== 'object' || typeof d.state !== 'string' || !d.state) return UNREADABLE;
-  if (d.providerKey !== SALESNAV_TPIG_PROVIDER_KEY) return { allowed: false, reason: 'tpig_agreement:provider_mismatch' };
+  // G N4: decide answers tenant_unresolved / provider_unresolved with providerKey null - name that state; a decision
+  // that DOES name a provider must name this one.
+  if (d.providerKey !== null && d.providerKey !== undefined && d.providerKey !== SALESNAV_TPIG_PROVIDER_KEY) {
+    return { allowed: false, reason: 'tpig_agreement:provider_mismatch' };
+  }
   if (d.allowed !== true) return { allowed: false, reason: `tpig_agreement:${d.state}` };
+  // G S2: allowed:true alone never opens SN. Only a CURRENT acceptance (current / current_immaterial_update) of THIS
+  // provider that rests on a consent record does; transition_grace (allowed, and built without a record of its own)
+  // never opens Sales Navigator (the SN agreement has immediateSuspension - no grace).
+  if (!OPENING_STATES.has(d.state)) return { allowed: false, reason: `tpig_agreement:${d.state}` };
+  if (d.providerKey !== SALESNAV_TPIG_PROVIDER_KEY) return { allowed: false, reason: 'tpig_agreement:provider_mismatch' };
+  if (typeof d.consentRecordId !== 'string' || !d.consentRecordId.trim()) return UNREADABLE;   // an acceptance we cannot point at
   return { allowed: true, reason: 'cleared' };
 }

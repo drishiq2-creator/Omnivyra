@@ -5,7 +5,7 @@
  * Sources (all existing; no new server read):
  *   - the extension's own status report (requestProductExtensionStatus('salesnav')) - step 1;
  *   - GET /api/salesnav/setup (requireTenantAccess = live membership; setup.readiness from
- *     backend/services/salesNav/readiness.ts; setup.acked / setup.ack = the LinkedIn notice; setup.bound) - steps 2, 5, 7, 8;
+ *     backend/services/salesNav/readiness.ts; setup.bound (P2: no notice acknowledgement)) - steps 2, 5, 7, 8;
  *   - GET /api/integration-governance/agreements (TPIG catalogue view + the central TPIG decision for
  *     salesnav:linkedin_sales_navigator + the server's Company Admin answer) - steps 3, 4;
  *   - the Agent B account signal (readinessTypes.ts), or ACCOUNT_SIGNAL_NOT_PROVIDED - steps 5, 6.
@@ -151,7 +151,6 @@ const NOT_ELIGIBLE_TEXT: Record<'free_account' | 'subscription_expired' | 'ident
 };
 
 const MEMBERSHIP_STOP_CODES = new Set(['MEMBERSHIP_REMOVED', 'COMPANY_SUSPENDED']);
-const NOTICE_FINAL = new Set(['final', 'approved']);
 
 // -- builder ------------------------------------------------------------------------------------------------------
 
@@ -271,14 +270,8 @@ function acceptedStep(i: OnboardingInput, presented: Draft, adminView: boolean |
     ? 'Read the agreement, confirm your authority, and accept it for your company.'
     : 'Ask a Company Admin of your company to review and accept it.';
 
-  // the LinkedIn notice (restrictionAck) is part of the same consent: required by the Sales Navigator gate
-  const setup = i.setup.state === 'ok' ? i.setup.setup : null;
-  const noticeFinal = !!setup && NOTICE_FINAL.has(String(setup.ack?.status ?? ''));
-  const noticeLine = !setup ? null
-    : !noticeFinal ? 'The LinkedIn notice is a draft awaiting legal review, so it cannot be acknowledged yet.'
-      : setup.acked === true ? 'Your company has acknowledged the LinkedIn notice.'
-        : setup.acked === null ? "We couldn't check the LinkedIn notice acknowledgement."
-          : 'Your company has not acknowledged the LinkedIn notice yet.';
+  // SN switch-on P2 (CT D1 2026-12-11): the LinkedIn notice acknowledgement is RETIRED - the SN agreement decision below
+  // is the one acceptance the gate needs.
 
   let agreementBlock: Draft | null = null;
   switch (d.state) {
@@ -304,15 +297,10 @@ function acceptedStep(i: OnboardingInput, presented: Draft, adminView: boolean |
     default:
       agreementBlock = block('unavailable', 'The Sales Navigator agreement cannot be accepted right now.', null, 'omnivyra_admin');
   }
-  if (agreementBlock) return { ...agreementBlock, detail: noticeLine ? [noticeLine] : [] };
+  if (agreementBlock) return agreementBlock;
 
   const acceptedLine = `Your company accepted version ${d.acceptedVersion ?? '?'}${d.acceptedAt ? ` on ${d.acceptedAt.slice(0, 10)}` : ''}.`;
-  if (!setup || setup.acked !== true || !noticeFinal) {
-    if (setup && setup.acked === null) return block('unknown', "We couldn't check the LinkedIn notice acknowledgement.", 'Reload the page to try again.', 'customer', null, [acceptedLine]);
-    return block(noticeFinal ? 'action_needed' : 'unavailable', noticeLine ?? 'The LinkedIn notice has not been acknowledged.',
-      noticeFinal ? 'Acknowledge the LinkedIn notice on this page when it is offered.' : null, noticeFinal ? 'customer' : 'omnivyra_admin', null, [acceptedLine]);
-  }
-  return pass('complete', [acceptedLine, noticeLine as string], 'customer');
+  return pass('complete', [acceptedLine], 'customer');
 }
 
 function associationStep(i: OnboardingInput, account: SalesNavAccountReadinessSignal, provided: boolean): Draft {

@@ -40,7 +40,7 @@ const json = (status: number, body: unknown) => ({ ok: status >= 200 && status <
 // -- today's production posture: the legal stop, no account, TPIG off ------------------------------------------------
 const STOP_READINESS = {
   providerAuthorisation: { extension: false, playwright: false },
-  customerAgreement: { notice: { wordingStatus: 'placeholder', accepted: false }, providerAgreement: 'draft' },
+  customerAgreement: { acceptance: 'not_evaluated', providerAgreement: 'draft' },
   engines: {
     chrome: { status: 'unavailable', reasons: ['legal_not_cleared', 'governance_off', 'provider_agreement_draft'] },
     playwright: { status: 'unavailable', reasons: ['legal_not_cleared', 'browser_login_disabled', 'governance_off', 'provider_agreement_draft'] },
@@ -64,7 +64,7 @@ const OPEN_SETUP = {
   gate: { allowed: true, reason: 'cleared' }, bound: true,
   readiness: {
     providerAuthorisation: { extension: true, playwright: false },
-    customerAgreement: { notice: { wordingStatus: 'final', accepted: true }, providerAgreement: 'approved' },
+    customerAgreement: { acceptance: 'accepted', providerAgreement: 'approved' },
     engines: { chrome: { status: 'decided_at_submission', reasons: [] }, playwright: { status: 'unavailable', reasons: ['browser_login_disabled'] } },
   },
   eligibility: OPEN_ELIGIBILITY,
@@ -262,31 +262,45 @@ describe('UAT-17: ONE sign-in action - the operational page holds NO pairing con
   });
 });
 
-describe('the LinkedIn notice is accepted in settings (#sn-customer-agreement), never on the operational page', () => {
+// SN switch-on P2 commit 2 (CT D1 2026-12-11) - NAMED CONTRACT CHANGE: the LinkedIn notice acknowledgement is retired
+// (POST /ack -> 410). The SN AGREEMENT is accepted in settings (#sn-customer-agreement); the operational page names a
+// closed agreement gate in the gate-closed section, with a link - never a notice block, text, checkbox or Accept.
+describe('the SN agreement is accepted in settings (#sn-customer-agreement), never on the operational page', () => {
   const noAckControl = () => {
+    expect(screen.queryByTestId('ack-needed')).toBeNull();
     expect(screen.queryByTestId('ack-panel')).toBeNull();
     expect(screen.queryByTestId('ack-text')).toBeNull();
     expect(screen.queryByRole('checkbox')).toBeNull();
     expect(screen.queryByRole('button', { name: 'Accept' })).toBeNull();
   };
-  it('not accepted: the named prerequisite with a link to the Customer agreement section; no text, checkbox or Accept; nothing posted', async () => {
-    serve({ ...OPEN_SETUP, acked: false, gate: { allowed: false, reason: 'ack_missing' } }, { agreements: AGREEMENTS });
+  it('not accepted: the gate names the Sales Navigator agreement with a link to the Customer agreement section; no notice; nothing posted', async () => {
+    serve({ ...OPEN_SETUP, acked: false, gate: { allowed: false, reason: 'tpig_agreement:required' } }, { agreements: AGREEMENTS });
     render(<SalesNavExtract companyId={COMPANY} currentUserId={USER} />);
-    const needed = await screen.findByTestId('ack-needed');
-    expect(needed).toHaveTextContent('LinkedIn notice');
-    expect(within(needed).getByTestId('ack-settings-link')).toHaveAttribute('href', AGREEMENT_LINK);
+    const closed = await screen.findByTestId('gate-closed');
+    expect(closed).toHaveTextContent('Sales Navigator agreement');
+    expect(closed).not.toHaveTextContent('LinkedIn notice');
+    expect(within(closed).getByTestId('agreement-settings-link')).toHaveAttribute('href', AGREEMENT_LINK);
     noAckControl();
-    expect(screen.getByTestId('submit-unmet').textContent).not.toMatch(/below/);
     expect(mockApiFetch.mock.calls.some(([u]) => String(u).startsWith('/api/salesnav/ack'))).toBe(false);
   });
-  it('acceptance unreadable: "couldn\'t check" (never "not accepted"), with the link; no Accept', async () => {
-    serve({ ...OPEN_SETUP, acked: null }, { agreements: AGREEMENTS });
+  it('agreement unreadable: "couldn\'t check ... try again" (never "not accepted"), with the link; no Accept', async () => {
+    serve({ ...OPEN_SETUP, gate: { allowed: false, reason: 'tpig_agreement:unreadable' } }, { agreements: AGREEMENTS });
     render(<SalesNavExtract companyId={COMPANY} currentUserId={USER} />);
-    const needed = await screen.findByTestId('ack-needed');
-    expect(needed).toHaveTextContent("couldn't check whether you've already accepted");
-    expect(needed).not.toHaveTextContent('has not been accepted');
-    expect(within(needed).getByTestId('ack-settings-link')).toHaveAttribute('href', AGREEMENT_LINK);
+    const closed = await screen.findByTestId('gate-closed');
+    expect(closed).toHaveTextContent("couldn't check");
+    expect(closed).not.toHaveTextContent('has not accepted');
+    expect(within(closed).getByTestId('agreement-settings-link')).toHaveAttribute('href', AGREEMENT_LINK);
     noAckControl();
+  });
+  it('the retired acknowledgement never gates: acked false/null with the gate CLEARED shows no notice and no gate-closed', async () => {
+    for (const acked of [false, null]) {
+      serve({ ...OPEN_SETUP, acked }, { agreements: AGREEMENTS });
+      const { unmount } = render(<SalesNavExtract companyId={COMPANY} currentUserId={USER} />);
+      await screen.findByTestId('request-form');
+      expect(screen.queryByTestId('gate-closed')).toBeNull();
+      noAckControl();
+      unmount();
+    }
   });
   it('under the legal stop the notice is not offered at all (the server refuses /ack)', async () => {
     serve(STOP_SETUP);

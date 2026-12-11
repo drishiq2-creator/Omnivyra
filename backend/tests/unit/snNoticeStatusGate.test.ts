@@ -32,6 +32,8 @@ const withSnStatus = (status: string) => {
 };
 const decided = (state: string, allowed: boolean) => jest.fn(async () => ({
   allowed, state, providerKey: SALESNAV_TPIG_PROVIDER_KEY, agreementId: SN_AGREEMENT_ID, agreementVersion: 'v1', missingScopes: [],
+  // G S2 (P2c2): an allowed decision rests on a consent record (decideFromRows sets it); the gate requires one
+  consentRecordId: allowed ? 'cr-1' : null,
 }) as never);
 
 describe('the server gate checks the SN agreement STATUS, not only the acceptance', () => {

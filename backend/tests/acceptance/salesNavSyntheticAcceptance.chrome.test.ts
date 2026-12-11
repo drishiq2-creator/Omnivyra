@@ -23,8 +23,6 @@ import { FakeTpigDb } from '../helpers/fakeTpigDb';
 const mockTpig = new FakeTpigDb();
 const mockActor = { user: '' };
 let mockCat: unknown = null;
-/** The LinkedIn notice: the repository's text and version; its wording STATUS is switchable here (TEST ONLY). */
-const mockNotice: { v: any } = { v: null };
 const mockApi: { route: (url: string, init?: any) => Promise<{ status: number; body: unknown }> } = { route: async () => ({ status: 500, body: null }) };
 
 jest.mock('../../../lib/platform/routeFactory', () => ({ createApiRoute: (h: unknown) => h }));
@@ -51,11 +49,6 @@ jest.mock('@/lib/apiFetch', () => ({
     return { status: r.status, ok: r.status >= 200 && r.status < 300, json: async () => r.body };
   },
 }));
-jest.mock('../../services/salesNav/restrictionAck', () => {
-  const actual = jest.requireActual('../../services/salesNav/restrictionAck');
-  mockNotice.v = { ...actual.SALESNAV_RESTRICTION_ACK };
-  return { ...actual, get SALESNAV_RESTRICTION_ACK() { return mockNotice.v; } };
-});
 jest.mock('../../../lib/security/safeFetch', () => ({ safeFetch: jest.fn(async (u: string) => { throw new Error(`harness: unexpected egress ${u}`); }) }));
 
 import type { Client } from 'pg';
@@ -79,7 +72,8 @@ import {
 } from '../../services/salesNav/allowancePolicy';
 import { SALESNAV_ELIGIBILITY_MECHANISM, SALESNAV_SOURCE, salesNavSourceType } from '../../services/salesNav/contract';
 import { normalizeSalesNavLocation } from '../../services/salesNav/location';
-import { recordSalesNavAck, SALESNAV_RESTRICTION_ACK } from '../../services/salesNav/restrictionAck';
+import { SALESNAV_RESTRICTION_ACK } from '../../services/salesNav/restrictionAck';
+import { salesNavRouteGate } from '../../services/salesNav/gate';
 import { accountKeyFor, allocationHandler } from '../../apiHandlers/salesNav/allocationRoutes';
 import { loadGovernance, loadSetupState } from '../../../components/prospects/salesnav/onboarding/onboardingClient';
 import { buildOnboardingSteps, submissionEnabled } from '../../../components/prospects/salesnav/onboarding/onboardingSteps';
@@ -125,13 +119,7 @@ function uiDeps(): SalesNavUiDeps {
       role: (mockTpig.tables.user_company_roles.find((r) => r.user_id === mockActor.user && r.company_id === companyId && r.status === 'active')?.role ?? null) as never,
       userId: mockActor.user,
     }),
-    // the REAL recordSalesNavAck (version + text-hash check); only its consent-ledger write lands in the FakeTpigDb
-    recordAck: (ctx, input) => recordSalesNavAck(ctx, input, { record: (async (c: any) => {
-      mockTpig.tables.consent_records.push({ id: `ack-${mockTpig.tables.consent_records.length + 1}`, organization_id: c.organizationId, platform: c.platform,
-        capability: c.capability, consent_version: c.consentVersion, granted_by: c.grantedBy, granted_at: c.grantedAt, revoked_at: null, revoked_by: null,
-        scope_snapshot: c.scopeSnapshot, metadata: c.metadata });
-      return { id: 'ack' };
-    }) as any, notice: SALESNAV_RESTRICTION_ACK }),   // SN B1: the notice in force here (the switchable TEST-ONLY status)
+    // P2 commit 2: POST /ack is retired (410) and records nothing - no recordAck double any more
     readiness: { env: { ...LEGAL_TEST_ENV, ...TPIG_TEST_ENV }, rpaLoginDisabled: true },
     eligibility: {
       // integration: no subscription / authorised-list DI - the read's production default port (C's seat evidence)
@@ -310,7 +298,8 @@ describePg('SN synthetic acceptance - CHROME EXTENSION engine (synthetic data, n
     ev.check('2 Agreement', 'TPIG decision after acceptance', { allowed: true, state: 'current', acceptedVersion: AGREEMENT_VERSION },
       { allowed: d.allowed, state: d.state, acceptedVersion: (d as any).acceptedVersion });
     const s = await checklist('B. TEST-ONLY agreement accepted by the Company Admin');
-    ev.check('1 Onboarding', 'after acceptance: agreement step (blocked only by the LinkedIn notice, not yet acknowledged)', true, ['action_needed', 'unavailable'].includes(String(statusOf(s, 'agreement_accepted'))));
+    // P2 (CT D1): the SN agreement is the one acceptance - no LinkedIn notice acknowledgement follows it any more
+    ev.check('1 Onboarding', 'after acceptance: agreement step complete (the SN agreement is the one acceptance)', 'complete', statusOf(s, 'agreement_accepted'));
     ev.check('1 Onboarding', 'after acceptance: submission still OFF (account not ready)', false, s.submissionEnabled);
   });
 
@@ -319,36 +308,43 @@ describePg('SN synthetic acceptance - CHROME EXTENSION engine (synthetic data, n
     paired = true;
     const bound = await extCall(bindHandler, ids.USER, { memberId: urnOf(ids.M_EXT) });
     ev.check('3 Eligibility', 'extension binds the attested member (POST /api/salesnav/bind)', 200, bound.status);
-    // SN B1: the notice is acknowledged company-wide, so an ordinary member is refused and the Company Admin records it
+    // SN switch-on P2 commit 2 (CT D1): POST /ack is RETIRED - 410 for the member AND the Company Admin; nothing recorded
+    const ledgerBefore = mockTpig.tables.consent_records.length;
     mockActor.user = ids.USER;
     const memberAck = call({ transport: 'extension', shownVersion: SALESNAV_RESTRICTION_ACK.version, shownTextSha256: SALESNAV_RESTRICTION_ACK.textSha256 }, { companyId: ids.ORG });
     await ackHandler(memberAck.req, memberAck.res, uiDeps());
-    ev.check('3 Eligibility', 'an ordinary member cannot acknowledge the company notice (POST /api/salesnav/ack)', 403, memberAck.res._status);
-    // SN B1: the REPOSITORY notice is a placeholder, so even the Company Admin's acknowledgement is refused (nothing written)
+    ev.check('3 Eligibility', 'POST /api/salesnav/ack by a member: retired (410 ACK_REPLACED_BY_AGREEMENT)',
+      { status: 410, body: { error: 'ACK_REPLACED_BY_AGREEMENT' } }, { status: memberAck.res._status, body: memberAck.res._json });
     mockActor.user = ids.ADMIN;
-    const placeholderAck = call({ transport: 'extension', shownVersion: SALESNAV_RESTRICTION_ACK.version, shownTextSha256: SALESNAV_RESTRICTION_ACK.textSha256 }, { companyId: ids.ORG });
-    await ackHandler(placeholderAck.req, placeholderAck.res, uiDeps());
+    const adminAck = call({ transport: 'extension', shownVersion: SALESNAV_RESTRICTION_ACK.version, shownTextSha256: SALESNAV_RESTRICTION_ACK.textSha256 }, { companyId: ids.ORG });
+    await ackHandler(adminAck.req, adminAck.res, uiDeps());
     mockActor.user = ids.USER;
-    ev.check('3 Eligibility', 'the placeholder notice cannot be acknowledged (409 NOTICE_NOT_FINAL)',
-      { status: 409, body: { error: 'NOTICE_NOT_FINAL' } }, { status: placeholderAck.res._status, body: placeholderAck.res._json });
-    const s0 = await checklist('C0. Extension paired, account bound - the REPOSITORY notice is still a placeholder (not acknowledgeable)');
-    ev.check('1 Onboarding', 'with the repository (placeholder) notice: agreement step', 'unavailable', statusOf(s0, 'agreement_accepted'));
-    ev.check('1 Onboarding', 'with the repository (placeholder) notice: submission OFF', false, s0.submissionEnabled);
-    // CT SAFETY ruling: with the PLACEHOLDER notice the SERVER gate refuses too (not only the checklist), even with the
-    // legal switch open in the test env
-    ev.check('3 Eligibility', 'server gate with the placeholder notice (legal open in the TEST env)',
-      { allowed: false, reason: 'notice_not_final' }, await w.gate({ organizationId: ids.ORG, initiatedBy: ids.USER } as any, 'extension'));
-    mockNotice.v = { ...mockNotice.v, status: 'final' };          // TEST ONLY: the notice wording treated as final (same version and text)
-    mockActor.user = ids.ADMIN;
-    const ack = call({ transport: 'extension', shownVersion: SALESNAV_RESTRICTION_ACK.version, shownTextSha256: SALESNAV_RESTRICTION_ACK.textSha256 }, { companyId: ids.ORG });
-    await ackHandler(ack.req, ack.res, uiDeps());
-    mockActor.user = ids.USER;
-    ev.put('ackResponse', { status: ack.res._status, body: ack.res._json });
-    ev.check('3 Eligibility', 'LinkedIn notice (final, TEST ONLY) acknowledged by the Company Admin (POST /api/salesnav/ack)', 200, ack.res._status);
-    ev.check('3 Eligibility', 'CONTROL: server gate with the notice marked final (TEST ONLY)',
+    ev.put('ackResponse', { status: adminAck.res._status, body: adminAck.res._json });
+    ev.check('3 Eligibility', 'POST /api/salesnav/ack by the Company Admin: retired (410 ACK_REPLACED_BY_AGREEMENT)',
+      { status: 410, body: { error: 'ACK_REPLACED_BY_AGREEMENT' } }, { status: adminAck.res._status, body: adminAck.res._json });
+    ev.check('3 Eligibility', 'the retired /ack recorded nothing in the consent ledger', ledgerBefore, mockTpig.tables.consent_records.length);
+    // CT SAFETY ruling (MIGRATED, P2): the REPOSITORY's SN agreement text can never open Sales Navigator, even with the
+    // legal switch open in the test env - the REAL repository catalogue (not this suite's TEST-ONLY one) -> notice_not_final,
+    // and the acceptance is never even decided
+    const repoCatalogue = jest.requireActual('../../services/tpig/agreementCatalogue').getAgreementCatalogue();
+    const decideSpy = jest.fn(decideIntegrationAgreement);
+    ev.check('3 Eligibility', 'server gate with the REPOSITORY SN agreement (a draft; legal open in the TEST env)',
+      { allowed: false, reason: 'notice_not_final' },
+      await salesNavRouteGate({ organizationId: ids.ORG, initiatedBy: ids.USER } as any, 'extension', { env: LEGAL_TEST_ENV, evaluate: w.flagsOn, catalogue: repoCatalogue, decide: decideSpy as any }));
+    ev.check('3 Eligibility', 'with the repository SN agreement the acceptance is never decided', 0, decideSpy.mock.calls.length);
+    // G S1: an APPROVED status on a PLACEHOLDER text is still refused (and still not decided)
+    const placeholderCat = buildCat(snAgreement(AGREEMENT_VERSION, { sections: [{ heading: 'Terms', body: 'Fees: [[OMNIVYRA-PLACEHOLDER]]' }] }));
+    ev.check('3 Eligibility', 'TEST-ONLY catalogue: the approved SN version is a placeholder', true, (placeholderCat as any).agreements.get('provider-salesnav-linkedin_sales_navigator')?.placeholder === true);
+    ev.check('3 Eligibility', 'server gate with an APPROVED but PLACEHOLDER SN agreement',
+      { allowed: false, reason: 'notice_not_final' },
+      await salesNavRouteGate({ organizationId: ids.ORG, initiatedBy: ids.USER } as any, 'extension', { env: LEGAL_TEST_ENV, evaluate: w.flagsOn, catalogue: placeholderCat as any, decide: decideSpy as any }));
+    ev.check('3 Eligibility', 'with a placeholder SN agreement the acceptance is never decided', 0, decideSpy.mock.calls.length);
+    // CONTROL: the suite's approved TEST-ONLY agreement, accepted above by the Company Admin -> the gate clears (the
+    // harness gate reads this process's catalogue and the ledger the real acceptance wrote)
+    ev.check('3 Eligibility', 'CONTROL: server gate with the accepted TEST-ONLY SN agreement',
       { allowed: true, reason: 'cleared' }, await w.gate({ organizationId: ids.ORG, initiatedBy: ids.USER } as any, 'extension'));
-    const s1 = await checklist('C. Same, with the notice wording marked final (TEST ONLY); no seat evidence yet');
-    ev.check('1 Onboarding', 'notice final (TEST ONLY): agreement step', 'complete', statusOf(s1, 'agreement_accepted'));
+    const s1 = await checklist('C. Extension paired, account bound, the TEST-ONLY SN agreement accepted; no seat evidence yet');
+    ev.check('1 Onboarding', 'agreement accepted: agreement step', 'complete', statusOf(s1, 'agreement_accepted'));
     ev.check('1 Onboarding', 'before seat evidence: subscription step is not passing', true, !['complete', 'reported'].includes(String(statusOf(s1, 'subscription_eligibility'))));
     ev.check('1 Onboarding', 'before seat evidence: submission OFF', false, s1.submissionEnabled);
 

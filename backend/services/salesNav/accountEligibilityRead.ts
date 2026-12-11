@@ -104,9 +104,11 @@ export function integrationFromGate(g: SalesNavGateDecision | null): Integration
   if (g.allowed === true) return 'enabled';
   const r = String(g.reason ?? '');
   if (r.startsWith('tenant_flag_off')) return 'not_enabled';
-  // P2 (CT D1): the SN agreement; unreadable and Omnivyra's states fall through to 'unreadable' (never "accept")
+  // P2 (CT D1): the SN agreement - accept (again) is the customer's; G S3: a decided Omnivyra-owned refusal is
+  // agreement_unavailable (never collapsed into 'unreadable'); only a read failure is 'unreadable'
   const agreement = salesNavAgreementGateClass(r);
   if (agreement === 'not_accepted' || agreement === 'changed') return 'notice_not_accepted';
+  if (agreement === 'unavailable') return 'agreement_unavailable';
   if (r === 'notice_not_final') return 'notice_not_final';     // CT ruling: the notice itself is not final
   return 'unreadable';
 }

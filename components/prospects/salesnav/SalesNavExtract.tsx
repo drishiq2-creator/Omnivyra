@@ -91,8 +91,8 @@ export const ONBOARDING_PREREQUISITE = 'Every Sales Navigator prerequisite liste
 /** UAT-17: the ONE extension sign-in lives on the settings page; this page only links to it. */
 export const CONNECT_EXTENSION_HREF = settingsHref('sn-browser-extension');
 export const CONNECT_EXTENSION_LABEL = 'Connect the extension in Sales Navigator settings';
-/** The LinkedIn notice is accepted in the settings page's Customer agreement section. */
-export const NOTICE_HREF = settingsHref('sn-customer-agreement');
+/** P2: the SN agreement is accepted in the settings page's Customer agreement section. */
+export const AGREEMENT_HREF = settingsHref('sn-customer-agreement');
 
 /**
  * Agent E (2026-11-28): the open / resumable sets come from THE contract (contract.ts, pure, no imports) instead of a
@@ -231,7 +231,9 @@ export default function SalesNavExtract({ companyId, isCompanyAdmin = false, cur
   // THE legal stop outranks every other state: no acknowledgement, no extension-account linking, no extraction - but the
   // whole workflow is SHOWN (owner 2026-12-04), with submit disabled and the stop named as the first unmet prerequisite.
   const legalStop = isLegalStop(setup);
-  const needsAck = !legalStop && setup.acked !== true;
+  // P2 (CT D1): the SN agreement (gate step 4) - accept / accept again / couldn't check link to the Customer agreement
+  const agreementClass = salesNavAgreementGateClass(setup.gate.reason);
+  const agreementLink = !setup.gate.allowed && (agreementClass === 'not_accepted' || agreementClass === 'changed' || agreementClass === 'unreadable');
   const hardStops = [
     ...(legalStop ? [LEGAL_STOP_PREREQUISITE] : !setup.gate.allowed ? [gateMessage(setup.gate.reason)] : []),
     ...(onboardingComplete ? [] : [ONBOARDING_PREREQUISITE]),
@@ -241,26 +243,18 @@ export default function SalesNavExtract({ companyId, isCompanyAdmin = false, cur
       {checklist}
       {setupError && <div className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800" role="alert">{setupError}</div>}
 
-      {!legalStop && !setup.gate.allowed && !needsAck && (
+      {!legalStop && !setup.gate.allowed && (
         <section className="rounded-2xl border border-gray-200 bg-white p-6 text-sm text-gray-700" data-testid="gate-closed">
           {gateMessage(setup.gate.reason)}
+          {agreementLink && (
+            <a href={AGREEMENT_HREF} data-testid="agreement-settings-link" className="mt-1 block font-medium text-purple-700 hover:underline">
+              Open the Sales Navigator agreement in Sales Navigator settings
+            </a>
+          )}
         </section>
       )}
 
-      {/* the LinkedIn notice: named here, accepted in settings (never offered under the legal stop - needsAck) */}
-      {needsAck && (
-        <section className="rounded-2xl border border-amber-200 bg-amber-50 p-4 text-sm text-amber-900" data-testid="ack-needed">
-          <p className="font-semibold">LinkedIn notice</p>
-          <p className="mt-1">{setup.acked === null
-            ? "We couldn't check whether you've already accepted the LinkedIn notice. Open Sales Navigator settings to check it again."
-            : 'The LinkedIn notice has not been accepted. Who acts: you. Read and accept it in Sales Navigator settings.'}</p>
-          <a href={NOTICE_HREF} data-testid="ack-settings-link" className="mt-1 inline-block font-medium text-purple-700 hover:underline">
-            Open the LinkedIn notice in Sales Navigator settings
-          </a>
-        </section>
-      )}
-
-      {!needsAck && setup.gate.allowed && (
+      {setup.gate.allowed && (
         <section className="rounded-2xl border border-gray-200 bg-white p-6 shadow-sm space-y-3">
           <p className="text-sm text-gray-700" data-testid="connection">
             {setup.bound === true ? 'Your LinkedIn account is connected through the Omnivyra extension.'

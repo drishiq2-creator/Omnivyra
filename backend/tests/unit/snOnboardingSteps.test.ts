@@ -24,7 +24,7 @@ const SHA = 'c'.repeat(64);
 
 const STOP_READINESS = {
   providerAuthorisation: { extension: false, playwright: false },
-  customerAgreement: { notice: { wordingStatus: 'placeholder', accepted: false }, providerAgreement: 'draft' as const },
+  customerAgreement: { acceptance: 'not_evaluated', providerAgreement: 'draft' as const },
   engines: {
     chrome: { status: 'unavailable' as const, reasons: ['legal_not_cleared', 'governance_off', 'provider_agreement_draft'] as never[] },
     playwright: { status: 'unavailable' as const, reasons: ['legal_not_cleared', 'browser_login_disabled', 'governance_off', 'provider_agreement_draft'] as never[] },
@@ -32,7 +32,7 @@ const STOP_READINESS = {
 };
 const CLEARED_READINESS = {
   providerAuthorisation: { extension: true, playwright: false },
-  customerAgreement: { notice: { wordingStatus: 'final', accepted: true }, providerAgreement: 'approved' as const },
+  customerAgreement: { acceptance: 'accepted', providerAgreement: 'approved' as const },
   engines: {
     chrome: { status: 'decided_at_submission' as const, reasons: [] as never[] },
     playwright: { status: 'unavailable' as const, reasons: ['legal_not_cleared', 'browser_login_disabled'] as never[] },
@@ -123,7 +123,6 @@ describe('submission (step 9) opens ONLY when every mandatory step passes', () =
     ['agreement not accepted', 'agreement_accepted', (i) => ({ ...i, governance: governanceOf('required') })],
     ['acceptance withdrawn', 'agreement_accepted', (i) => ({ ...i, governance: governanceOf('withdrawn') })],
     ['acceptance superseded', 'agreement_accepted', (i) => ({ ...i, governance: governanceOf('superseded') })],
-    ['LinkedIn notice not acknowledged', 'agreement_accepted', (i) => ({ ...i, setup: setupOf(CLEARED_READINESS, { acked: false }) })],
     ['account not associated', 'account_association', (i) => ({ ...i, account: { ...GREEN_ACCOUNT, association: { state: 'not_associated' } } })],
     ['account association revoked', 'account_association', (i) => ({ ...i, account: { ...GREEN_ACCOUNT, association: { state: 'refused', reason: 'revoked' } } })],
     ['subscription not verifiable (no signal)', 'subscription_eligibility', (i) => ({ ...i, account: { ...GREEN_ACCOUNT, subscription: ACCOUNT_SIGNAL_NOT_PROVIDED.subscription } })],
@@ -181,6 +180,28 @@ describe("today's posture (legal/provider stop): honest, actionable, nothing mis
     expect(s.submission.whyUnavailable).toContain(s.agreement_presented.title);
     expect(s.submission.whyUnavailable).toContain(s.provider_authorisation.title);
     expect(s.submission.whyUnavailable).not.toMatch(/steps? \d/);
+  });
+});
+
+// SN switch-on P2 commit 2 (CT D1 2026-12-11) - NAMED CONTRACT CHANGE: the LinkedIn-restriction acknowledgement is
+// RETIRED (POST /ack -> 410); the SN agreement is the one acceptance. It was the MUTATION row "LinkedIn notice not
+// acknowledged -> agreement_accepted fails"; it is now the opposite: the agreement step does not read the notice at all.
+describe('the retired LinkedIn notice acknowledgement no longer gates the agreement step', () => {
+  it.each([
+    ['not acknowledged', { acked: false }],
+    ['acknowledgement unreadable', { acked: null }],
+    ['a PLACEHOLDER notice', { acked: false, ack: { version: 'p0', textSha256: SHA, text: 'PLACEHOLDER', status: 'placeholder' } }],
+  ])('notice %s + agreement accepted -> agreement_accepted complete, submission open, no notice line', (_l, over) => {
+    const steps = buildOnboardingSteps({ ...green(), setup: setupOf(CLEARED_READINESS, over) });
+    const s = byId(steps);
+    expect(s.agreement_accepted.status).toBe('complete');
+    expect(JSON.stringify(s.agreement_accepted)).not.toMatch(/LinkedIn notice/i);
+    expect(submissionEnabled(steps)).toBe(true);
+  });
+  it('CONTROL: the agreement itself still gates (not accepted -> action_needed, submission closed)', () => {
+    const steps = buildOnboardingSteps({ ...green(), governance: governanceOf('required'), setup: setupOf(CLEARED_READINESS, { acked: true }) });
+    expect(byId(steps).agreement_accepted.status).toBe('action_needed');
+    expect(submissionEnabled(steps)).toBe(false);
   });
 });
 
