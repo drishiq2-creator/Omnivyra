@@ -13,10 +13,11 @@
  *                            - uid_map is not the identity map (own user namespace);
  *                            - more seccomp filters than the parent (Seccomp_filters), or - on a kernel without that
  *                              field - Seccomp 2 while the parent is unfiltered;
- *                            - NoNewPrivs 1 while the parent is 0. (Parent already 1: recorded as non-discriminating,
- *                              never counted as evidence; the two checks above must still hold.)
- *   --expect=unsandboxed   FAILING CONTROL for the same probe: a renderer with the identity uid_map AND (with filter
- *                          counts) a renderer with no seccomp filter beyond the parent's. NoNewPrivs: Chromium sets it
+ *                            - NoNewPrivs 1: a NECESSARY CONDITION, NOT EVIDENCE (Chromium sets it on every child,
+ *                              sandboxed or not - CI 48722180986); the two checks above carry the proof.
+ *   --expect=unsandboxed   FAILING CONTROL for the same probe: ONE renderer that is unsandboxed on every available
+ *                          signal - the identity uid_map, (with filter counts) no seccomp filter beyond the parent's,
+ *                          and (parent unfiltered) Seccomp != 2; each signal is also checked on its own. NoNewPrivs: Chromium sets it
  *                          on its children even with --no-sandbox, so when every renderer has it, it is recorded as
  *                          non-discriminating (a note, never evidence); the sandboxed side still requires it.
  *   --expect=refused       BROWSER_SANDBOX_REFUSED and no Chromium process at all (live or zombie)
@@ -139,13 +140,28 @@ function judge(expect, facts) {
     }
     // G R2-3: the in-run failing control for the seccomp-filter discriminator - an unsandboxed renderer must have NO
     // filter beyond the parent's, else "more filters than the parent" proves nothing in this run.
-    if (parent && parent.seccompFilters !== null) {
-      const counted = renderers.filter((r) => r.seccompFilters !== null);
-      if (!counted.some((r) => r.seccompFilters <= parent.seccompFilters)) {
+    const filterCounts = Boolean(parent) && parent.seccompFilters !== null;
+    const unfiltered = (r) => r.seccompFilters !== null && r.seccompFilters <= parent.seccompFilters;
+    if (filterCounts) {
+      if (!renderers.some(unfiltered)) {
         reasons.push('no renderer without an extra seccomp filter: the seccomp-filter check cannot tell sandboxed from unsandboxed');
       }
     } else {
       notes.push('no Seccomp_filters count on this kernel: the seccomp-filter control cannot run here');
+    }
+    // G r7c S1: the seccomp MODE is evidence on the sandboxed side wherever the parent is unfiltered (and is the ONLY
+    // seccomp evidence without filter counts), so it needs its own control: an unsandboxed renderer with Seccomp != 2.
+    const modeDiscriminates = Boolean(parent) && parent.seccomp !== '2';
+    if (modeDiscriminates && !renderers.some((r) => r.seccomp !== '2')) {
+      reasons.push('no renderer with Seccomp != 2: the seccomp-mode check cannot tell sandboxed from unsandboxed');
+    }
+    // G r7c N1: the signals must come from ONE renderer - each signal met by a different renderer proves nothing
+    // about any single process.
+    const unsandboxedOnEverySignal = (r) => r.uidMapIdentity
+      && (!filterCounts || unfiltered(r))
+      && (!modeDiscriminates || r.seccomp !== '2');
+    if (parent && !renderers.some(unsandboxedOnEverySignal)) {
+      reasons.push('no single renderer is unsandboxed on every signal (identity uid_map, no extra seccomp filter, Seccomp != 2 where the parent is unfiltered)');
     }
   } else if (expect === 'refused') {
     if (facts.refusedCode !== 'BROWSER_SANDBOX_REFUSED') reasons.push(`not refused (code=${facts.refusedCode})`);

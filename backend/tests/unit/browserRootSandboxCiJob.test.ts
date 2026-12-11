@@ -187,6 +187,39 @@ describe('sandbox-check.js judge (pure) - G F-4: evidence must DIFFER from the h
     expect(filtered.reasons.join(' ')).toMatch(/seccomp filter/);
     expect(check.judge('unsandboxed', { chromiumSandbox: true, parent: PARENT, procs: [nnp1()] }).ok).toBe(false);
   });
+  it('G r7c S1: without Seccomp_filters counts the seccomp MODE is controlled - a Seccomp 2 renderer (parent 0) fails the control', () => {
+    const noCountsParent = { seccomp: '0', seccompFilters: null, noNewPrivs: '0' };
+    const v = check.judge('unsandboxed', { chromiumSandbox: false, parent: noCountsParent, procs: [c({ seccomp: '2', seccompFilters: null })] });
+    expect(v.ok).toBe(false);
+    expect(v.reasons.join(' ')).toMatch(/Seccomp != 2/);
+    // control holds with an unfiltered renderer
+    expect(check.judge('unsandboxed', { chromiumSandbox: false, parent: noCountsParent, procs: [c({ seccompFilters: null })] }).ok).toBe(true);
+    // the docker-default parent is already Seccomp 2: the mode cannot discriminate there and is not required
+    const dockerParent = { seccomp: '2', seccompFilters: 1, noNewPrivs: '0' };
+    expect(check.judge('unsandboxed', { chromiumSandbox: false, parent: dockerParent, procs: [c({ seccomp: '2', seccompFilters: 1 })] }).ok).toBe(true);
+  });
+  // Exact reason strings: the single-renderer reason names every signal, so a regex would also match it and hide the
+  // loss of an individual check (r7d mutants uidmap / seccomp / s1mode survived a regex).
+  const R_UIDMAP = 'no renderer with the identity uid_map: the probe cannot tell sandboxed from unsandboxed';
+  const R_FILTER = 'no renderer without an extra seccomp filter: the seccomp-filter check cannot tell sandboxed from unsandboxed';
+  const R_MODE = 'no renderer with Seccomp != 2: the seccomp-mode check cannot tell sandboxed from unsandboxed';
+  const R_SINGLE = 'no single renderer is unsandboxed on every signal (identity uid_map, no extra seccomp filter, Seccomp != 2 where the parent is unfiltered)';
+  const ctlOf = (procs: object[], parent: object = PARENT) => check.judge('unsandboxed', { chromiumSandbox: false, parent, procs });
+  it('G r7c: each signal has its OWN control reason (exact strings, not a shared regex)', () => {
+    expect(ctlOf([c({ uidMapIdentity: false })]).reasons).toContain(R_UIDMAP);
+    expect(ctlOf([c({ seccomp: '0', seccompFilters: 1 })]).reasons).toContain(R_FILTER);
+    expect(ctlOf([c({ seccomp: '2', seccompFilters: null })], { seccomp: '0', seccompFilters: null, noNewPrivs: '0' }).reasons).toContain(R_MODE);
+  });
+  it('G r7c N1: ONE renderer must be unsandboxed on every available signal - each split pair fails the control on R_SINGLE alone', () => {
+    // uid_map | filter split: A identity but filtered (mode unfiltered), B unfiltered but own namespace
+    expect(ctlOf([c({ pid: 1, seccompFilters: 1 }), c({ pid: 2, uidMapIdentity: false })]).reasons).toEqual([R_SINGLE]);
+    // uid_map | mode split: A identity but Seccomp 2 (no extra filter), B Seccomp 0 but own namespace
+    expect(ctlOf([c({ pid: 1, seccomp: '2' }), c({ pid: 2, uidMapIdentity: false })]).reasons).toEqual([R_SINGLE]);
+    // filter | mode split (both identity): A filtered but Seccomp 0, B Seccomp 2 but no extra filter
+    expect(ctlOf([c({ pid: 1, seccompFilters: 1 }), c({ pid: 2, seccomp: '2' })]).reasons).toEqual([R_SINGLE]);
+    // one renderer meeting every signal (alongside split ones) holds
+    expect(ctlOf([c({ pid: 1, seccompFilters: 1 }), c({ pid: 2, uidMapIdentity: false }), c({ pid: 3 })])).toMatchObject({ ok: true, reasons: [] });
+  });
   describe('ROOT-1 r7b: the exact CI tables (run 48722180986, job 149771008973)', () => {
     const P = (pid: number, type: string, uidMapIdentity: boolean, seccomp: string, seccompFilters: number, noNewPrivs: string) =>
       ({ pid, type, state: 'S', uidMapIdentity, seccomp, seccompFilters, noNewPrivs, environReadable: true, secretEnvKeys: [] });
