@@ -33,15 +33,22 @@ const takeScreenshot = async (page: any, filename: string) => {
   return filename;
 };
 
-export const executeRedditRpaTask = async (task: RedditRpaTask): Promise<RedditRpaResult> => {
+/** The handler's I/O, injectable for tests (the dynamic `import('playwright')` cannot be mocked under jest). */
+export type RedditRpaDeps = {
+  loadPlaywright: () => Promise<any | null>;
+  launchBrowser: typeof launchBrowser;
+};
+const defaultDeps: RedditRpaDeps = { loadPlaywright, launchBrowser };
+
+export const executeRedditRpaTask = async (task: RedditRpaTask, deps: RedditRpaDeps = defaultDeps): Promise<RedditRpaResult> => {
   let browser: any = null;
   try {
-    const pw = await loadPlaywright();
+    const pw = await deps.loadPlaywright();
     if (!pw?.chromium?.launch) {
       return { success: false, error: 'PLAYWRIGHT_NOT_INSTALLED' };
     }
 
-    browser = await launchBrowser({ purpose: 'reddit-rpa', playwright: pw });
+    browser = await deps.launchBrowser({ purpose: 'reddit-rpa', playwright: pw });
     const context = await browser.newContext();
     const page = await context.newPage();
 
