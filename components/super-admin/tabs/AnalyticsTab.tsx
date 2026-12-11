@@ -37,8 +37,17 @@ export default function AnalyticsTab(props: AnalyticsTabProps) {
     setGscSummary, setIsLoadingGaAnalytics, setSelectedGscPropertyId, setSelectedPropertyId
   } = f;
   // PL-241: a summary that was not read (null once loading ended: the API answered 503 ANALYTICS_UNREADABLE or failed)
-  // or that is malformed is UNKNOWN - never rendered as 0.
-  const readSummary = analyticsSummary && Number.isFinite(analyticsSummary.total_posts) ? analyticsSummary : null;
+  // or that is malformed is UNKNOWN - never rendered as 0. Read = all four totals are finite numbers AND platforms is an
+  // array (G F6): one missing or non-numeric total makes the whole summary unknown, never a partly-zero card row.
+  const readSummary =
+    analyticsSummary
+    && Number.isFinite(analyticsSummary.total_posts)
+    && Number.isFinite(analyticsSummary.total_engagement)
+    && Number.isFinite(analyticsSummary.total_reach)
+    && Number.isFinite(analyticsSummary.avg_engagement_rate)
+    && Array.isArray(analyticsSummary.platforms)
+      ? analyticsSummary
+      : null;
   const cardValue = (value: (s: NonNullable<typeof readSummary>) => string): string =>
     isLoadingAnalytics ? '—' : readSummary ? value(readSummary) : 'Unknown';
   return (

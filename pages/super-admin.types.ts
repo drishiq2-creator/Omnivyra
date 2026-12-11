@@ -52,7 +52,10 @@ export interface AnalyticsSummary {
   total_reach: number;
   avg_engagement_rate: number;
   platforms: PlatformAnalyticsRow[];
-  /** PL-241: content_analytics rows with no scheduled_post_id (not posts; not counted in total_posts). */
+  /**
+   * PL-241: content_analytics rows with no scheduled_post_id. They are not posts and are EXCLUDED FROM ALL TOTALS
+   * (total_posts, total_engagement, total_reach, avg_engagement_rate and every platforms[] row), counted only here.
+   */
   rows_without_post?: number;
 }
 

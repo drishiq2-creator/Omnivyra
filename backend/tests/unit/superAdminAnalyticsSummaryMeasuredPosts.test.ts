@@ -15,8 +15,11 @@ jest.mock('../../../backend/services/rbacService', () => ({ isPlatformSuperAdmin
 
 type Row = Record<string, unknown> & { id: string };
 type PageAnswer = { data: unknown; error: unknown } | undefined;
-const mockDb: { rows: Row[]; cap: number; calls: Array<{ gt: string | null; limit: number | null }>; answerFor: (page: number) => PageAnswer } = {
-  rows: [], cap: 1000, calls: [], answerFor: () => undefined,
+const mockDb: {
+  rows: Row[]; cap: number; calls: Array<{ gt: string | null; limit: number | null }>; answerFor: (page: number) => PageAnswer;
+  rejectOn: number | null;
+} = {
+  rows: [], cap: 1000, calls: [], answerFor: () => undefined, rejectOn: null,
 };
 jest.mock('../../../backend/db/supabaseClient', () => ({
   supabase: {
@@ -32,6 +35,8 @@ jest.mock('../../../backend/db/supabaseClient', () => ({
         then: (resolve: (v: unknown) => void, reject: (e: unknown) => void) => {
           const page = mockDb.calls.length;
           mockDb.calls.push({ gt: q.gt, limit: q.limit });
+          // A REJECTED query (network drop, client throw): reaches the handler's outer catch, not the { error } branch.
+          if (mockDb.rejectOn === page) return Promise.reject(new Error('socket hang up')).then(resolve, reject);
           const forced = mockDb.answerFor(page);
           if (forced) return Promise.resolve(forced).then(resolve, reject);
           // PostgREST semantics: rows in id order after the cursor, at most min(limit, server max-rows).
@@ -61,7 +66,7 @@ const id = (n: number) => `00000000-0000-4000-8000-${String(n).padStart(12, '0')
 const row = (n: number, post: string | null, extra: Record<string, unknown> = {}): Row =>
   ({ id: id(n), scheduled_post_id: post, platform: 'linkedin', likes: 1, comments: 0, shares: 0, saves: 0, retweets: 0, quotes: 0, reactions: 0, reach: 10, impressions: 0, engagement_rate: 0, ...extra });
 
-beforeEach(() => { mockDb.rows = []; mockDb.cap = 1000; mockDb.calls = []; mockDb.answerFor = () => undefined; });
+beforeEach(() => { mockDb.rows = []; mockDb.cap = 1000; mockDb.calls = []; mockDb.answerFor = () => undefined; mockDb.rejectOn = null; });
 
 describe('PL-241: measured posts = DISTINCT posts over the WHOLE table', () => {
   it('a server row cap (max-rows 1000) does not undercount: 2500 rows of 2500 posts -> 2500', async () => {
@@ -70,6 +75,9 @@ describe('PL-241: measured posts = DISTINCT posts over the WHOLE table', () => {
     expect(r.status).toBe(200);
     expect(r.body.total_posts).toBe(2500);
     expect(r.body.platforms).toEqual([expect.objectContaining({ platform: 'linkedin', total_posts: 2500 })]);
+    // G F5: the keyset cursor. Pages of 1000 / 1000 / 500, then the EMPTY page that ends the read: 4 calls, and each
+    // page after the first starts after the LAST id of the page before it (a data[0].id cursor would re-read rows).
+    expect(mockDb.calls.map((c) => c.gt)).toEqual([null, id(1000), id(2000), id(2500)]);
   });
   it('a cap SMALLER than the page size (max-rows 300) still reads everything (paging ends on an EMPTY page)', async () => {
     mockDb.cap = 300;
@@ -83,19 +91,39 @@ describe('PL-241: measured posts = DISTINCT posts over the WHOLE table', () => {
     expect(r.body.total_posts).toBe(2);
     expect(r.body.total_engagement).toBe(4);
   });
-  it('rows without scheduled_post_id are NOT posts: not counted, reported as rows_without_post', async () => {
-    mockDb.rows = [row(1, 'p1'), row(2, null), row(3, null), row(4, '')];
+  it('rows without scheduled_post_id are NOT posts: excluded from ALL totals, reported as rows_without_post', async () => {
+    const big = { likes: 100, reach: 1000, engagement_rate: 50 };
+    mockDb.rows = [row(1, 'p1', { engagement_rate: 2 }), row(2, null, big), row(3, null, big), row(4, '', big)];
     const r = await call();
     expect(r.status).toBe(200);
     expect(r.body.total_posts).toBe(1);
-    expect(r.body.platforms[0].total_posts).toBe(1);
     expect(r.body.rows_without_post).toBe(3);
+    // G F7: none of the post-less rows reaches any total or any platform row.
+    expect(r.body.total_engagement).toBe(1);
+    expect(r.body.total_reach).toBe(10);
+    expect(r.body.avg_engagement_rate).toBe(2);
+    expect(r.body.platforms).toEqual([{ platform: 'linkedin', total_posts: 1, total_engagement: 1, total_reach: 10, avg_engagement_rate: 2 }]);
   });
-  it('CONTROL: an empty table is a real, READ zero (200, 0 posts)', async () => {
+  it('CONTROL: an empty table is a real, READ zero (200, 0 posts) - holds on the pre-PL-241 handler too', async () => {
     const r = await call();
     expect(r.status).toBe(200);
     expect(r.body.total_posts).toBe(0);
+  });
+  it('the new rows_without_post field is a READ 0 on an empty table', async () => {
+    const r = await call();
     expect(r.body.rows_without_post).toBe(0);
+  });
+  it('G F2: a row id repeated across pages is counted ONCE (the seen-id skip)', async () => {
+    mockDb.cap = 2;
+    mockDb.rows = [row(1, 'p1'), row(2, 'p2'), row(3, 'p3')];
+    // page 0 = ids 1,2 (natural); page 1 is forced to repeat id 2 next to id 3; page 2 (after id 3) is empty.
+    mockDb.answerFor = (p) => (p === 1 ? { data: [row(2, 'p2'), row(3, 'p3')], error: null } : undefined);
+    const r = await call();
+    expect(r.status).toBe(200);
+    expect(mockDb.calls.length).toBe(3);
+    expect(r.body.total_posts).toBe(3);
+    expect(r.body.total_engagement).toBe(3); // 4 if row 2 were summed twice
+    expect(r.body.total_reach).toBe(30);
   });
 });
 
@@ -122,5 +150,37 @@ describe('PL-241: an unreadable page is UNREADABLE, never 0 and never a partial 
     expect(r.status).toBe(503);
     expect(r.body).toEqual(UNREADABLE);
     expect(mockDb.calls.length).toBeGreaterThanOrEqual(2);
+  });
+  it('G F2: a REJECTED query (thrown, not { error }) -> the outer catch answers 503, never 500 and never 0', async () => {
+    mockDb.rows = Array.from({ length: 1500 }, (_, i) => row(i + 1, `post-${i + 1}`));
+    mockDb.rejectOn = 1;
+    const r = await call();
+    expect(mockDb.calls.length).toBe(2);
+    expect(r.status).toBe(503);
+    expect(r.body).toEqual(UNREADABLE);
+  });
+  it('G F2: a row without an id -> 503 (the cursor cannot advance past it)', async () => {
+    mockDb.answerFor = (p) => (p === 0 ? { data: [row(1, 'p1'), { scheduled_post_id: 'p2', likes: 1 }], error: null } : undefined);
+    const r = await call();
+    expect(r.status).toBe(503);
+    expect(r.body).toEqual(UNREADABLE);
+  });
+  it.each([
+    ['{}', {}],
+    // array-LIKE: without the Array.isArray check, length 0 would read as the empty page that ends paging -> a 200 zero
+    ['{ length: 0 }', { length: 0 }],
+  ])('G F2: data that is an OBJECT %s, not an array -> 503 (blank read), never 0', async (_label, data) => {
+    mockDb.answerFor = (p) => (p === 0 ? { data, error: null } : undefined);
+    const r = await call();
+    expect(r.status).toBe(503);
+    expect(r.body).toEqual(UNREADABLE);
+  });
+  it('G F2: a read that never reaches an empty page stops at 5000 pages -> 503, never a partial count', async () => {
+    // fast in-memory: every page answers one NEW row, so the read can only end at the page cap.
+    mockDb.answerFor = (p) => ({ data: [row(p + 1, `post-${p + 1}`)], error: null });
+    const r = await call();
+    expect(mockDb.calls.length).toBe(5000);
+    expect(r.status).toBe(503);
+    expect(r.body).toEqual(UNREADABLE);
   });
 });

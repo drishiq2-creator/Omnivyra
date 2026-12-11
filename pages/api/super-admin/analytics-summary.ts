@@ -111,7 +111,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     >();
 
     rows.forEach((row: any) => {
-      // PL-241: a measured post is a DISTINCT scheduled_post_id; a row without one is not a post (counted apart).
+      // PL-241: a measured post is a DISTINCT scheduled_post_id. A row without one is not a post: it is EXCLUDED FROM
+      // ALL TOTALS (posts, engagement, reach, rate, and every platform row) and only counted in rows_without_post.
       if (row.scheduled_post_id === null || row.scheduled_post_id === undefined || String(row.scheduled_post_id) === '') {
         rowsWithoutPost += 1;
         return;
@@ -194,7 +195,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       total_reach: totalReach,
       avg_engagement_rate: totalRateCount ? totalRateSum / totalRateCount : 0,
       platforms,
-      rows_without_post: rowsWithoutPost,
+      rows_without_post: rowsWithoutPost, // excluded from every total above (PL-241, G F7)
     });
   } catch (error) {
     return res.status(503).json({ error: 'ANALYTICS_UNREADABLE' });

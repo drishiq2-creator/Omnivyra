@@ -50,6 +50,30 @@ it('a malformed summary (total_posts not a number) is unknown too', async () => 
   await waitFor(() => expect(screen.getAllByText(/^Unknown$/).length).toBe(4));
 });
 
+// G F6: total_posts alone is not enough - EVERY total must be a finite number and platforms an array, else Unknown.
+const FULL = { total_posts: 3, total_engagement: 7, total_reach: 9, avg_engagement_rate: 1.5, platforms: [] as unknown[] };
+it.each([
+  ['total_engagement missing', { ...FULL, total_engagement: undefined }],
+  ['total_reach null', { ...FULL, total_reach: null }],
+  ['avg_engagement_rate a string', { ...FULL, avg_engagement_rate: '1.5' }],
+  ['platforms not an array', { ...FULL, platforms: { linkedin: 1 } }],
+  ['platforms missing', { ...FULL, platforms: undefined }],
+])('G F6: a summary with %s is unknown in every card and in the table - never a 0', async (_label, summary) => {
+  renderTab(summary);
+  await waitFor(() => expect(screen.getAllByText(/^Unknown$/).length).toBe(4));
+  expect(screen.getByText(/could not be read/i)).toBeInTheDocument();
+  expect(screen.queryByText(/^0$/)).toBeNull();
+  expect(screen.queryByText(/^0\.00%$/)).toBeNull();
+});
+
+it('CONTROL (G F6): the same summary with every field well-formed renders its real numbers', async () => {
+  renderTab(FULL);
+  await waitFor(() => expect(screen.getByText('7')).toBeInTheDocument());
+  expect(screen.getByText('9')).toBeInTheDocument();
+  expect(screen.getByText('1.50%')).toBeInTheDocument();
+  expect(screen.queryByText(/^Unknown$/)).toBeNull();
+});
+
 it('CONTROL: a READ empty summary shows real zeros and "no data yet"', async () => {
   renderTab({ total_posts: 0, total_engagement: 0, total_reach: 0, avg_engagement_rate: 0, platforms: [] });
   await waitFor(() => expect(screen.getByText(/No analytics data available yet/i)).toBeInTheDocument());
