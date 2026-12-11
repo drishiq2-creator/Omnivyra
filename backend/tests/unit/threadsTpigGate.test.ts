@@ -121,11 +121,33 @@ describe('persistThreadsConnection: the central gate runs before any social_acco
     expect(supabase.from).toHaveBeenCalledWith('social_accounts');
   });
 
-  it('enforce, Instagram accepted but NOT Threads: refused (an Instagram acceptance never covers Threads)', async () => {
+  // P1b C3 - INVERTED (CT decision A: ONE social acceptance covers every social provider, reversing D-5 for social).
+  // OLD: "enforce, Instagram accepted but NOT Threads: refused (an Instagram acceptance never covers Threads)".
+  // NEW: the umbrella accepted (via Instagram) covers Threads when its scopes cover Threads; without the threads_*
+  // scopes it is refused for SCOPE (not because Instagram != Threads); with no social acceptance it is required.
+  it('enforce, the social umbrella accepted via Instagram WITH the Threads scopes: Threads is covered, reaches the database', async () => {
+    setTpigMode('enforce');
+    ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, ['social:instagram'], THREADS_ACCEPTED_SCOPES));
+    await expect(persist()).rejects.toThrow('database touched');
+    expect(supabase.from).toHaveBeenCalledWith('social_accounts');
+  });
+  it('enforce, the umbrella accepted via Instagram WITHOUT the threads_* scopes: refused scope_not_accepted (scope, not platform)', async () => {
     setTpigMode('enforce');
     ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, ['social:instagram', 'social:facebook']));
-    await expect(persist()).rejects.toMatchObject({ decision: expect.objectContaining({ providerKey: 'social:threads' }) });
+    await expect(persist()).rejects.toMatchObject({ decision: expect.objectContaining({ providerKey: 'social:threads', state: 'scope_not_accepted' }) });
     expect(supabase.from).not.toHaveBeenCalled();
+  });
+  it('enforce, no social acceptance (a crm acceptance only): refused required - another category never covers Threads', async () => {
+    setTpigMode('enforce');
+    ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, ['crm:hubspot'], THREADS_ACCEPTED_SCOPES));
+    await expect(persist()).rejects.toMatchObject({ decision: expect.objectContaining({ providerKey: 'social:threads', state: 'required' }) });
+    expect(supabase.from).not.toHaveBeenCalled();
+  });
+  it('RED CONTROL: the OLD per-provider expectation ("Instagram accepted -> Threads refused") now FAILS under the umbrella', async () => {
+    setTpigMode('enforce');
+    ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, ['social:instagram'], THREADS_ACCEPTED_SCOPES));
+    const oldExpectation = expect(persist()).rejects.toMatchObject({ decision: expect.objectContaining({ providerKey: 'social:threads' }) });
+    await expect(oldExpectation).rejects.toThrow();
   });
 
   it('G F1: enforce, a social:threads acceptance WITHOUT the threads_* scopes: refused scope_not_accepted at persist, nothing written', async () => {

@@ -93,6 +93,13 @@ describe('PL-250: the social umbrella covers every scope a social connection can
   it('every threads_* permission Meta can grant is covered (a granted extra never fails closed)', () => {
     expect(THREADS_PERMISSIONS.filter((s) => !covered.has(s))).toEqual([]);
   });
+  it('PL-250 (C3, with the Threads fix merged): every scope the Threads start route requests (THREADS_OAUTH_SCOPES) is covered, and the scan found that route', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { THREADS_OAUTH_SCOPES } = require('../../services/threadsOAuthService');
+    expect(THREADS_OAUTH_SCOPES.length).toBeGreaterThan(0);
+    expect((THREADS_OAUTH_SCOPES as string[]).filter((s) => !covered.has(s))).toEqual([]);
+    expect(sites.join(' ')).toMatch(/auth\/threads\.ts:THREADS_OAUTH_SCOPES/);
+  });
   it('the gate-test harness acceptance scopes are covered too', () => {
     expect(ALL_REQUESTED_SCOPES.filter((s) => !covered.has(s))).toEqual([]);
   });
