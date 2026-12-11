@@ -197,7 +197,7 @@ export async function getPlatformsWithTokensForOrg(
     .select('platform')
     .in('user_id', userIds)
     .eq('is_active', true)
-    .or(`company_id.eq.${organization_id},company_id.is.null`)
+    .eq('company_id', organization_id) // PL-255 (1b): only the org's own accounts (same rule as the send)
     .not('access_token', 'is', null);
   // UAT-001: a failed read is not "no platforms connected" - throw so callers answer an error, not an empty list.
   if (error) throw new Error(`social_accounts read failed: ${error.message}`);
@@ -220,7 +220,7 @@ export async function getPlatformsWithActiveSocialAccountsForOrg(
     .select('platform')
     .in('user_id', userIds)
     .eq('is_active', true)
-    .or(`company_id.eq.${organization_id},company_id.is.null`)
+    .eq('company_id', organization_id) // PL-255 (1b): only the org's own accounts (same rule as the send)
     .not('platform_user_id', 'like', 'planning_%');
   if (error) throw new Error(`social_accounts read failed: ${error.message}`);
   return platformSet(saRows);
@@ -242,7 +242,7 @@ export async function getPlatformsNeedingReconnectForOrg(
     .select('platform')
     .in('user_id', userIds)
     .eq('is_active', false)
-    .or(`company_id.eq.${organization_id},company_id.is.null`)
+    .eq('company_id', organization_id) // PL-255 (1b): only the org's own accounts (same rule as the send)
     .not('access_token', 'is', null)
     .not('platform_user_id', 'like', 'planning_%');
   if (error) throw new Error(`social_accounts read failed: ${error.message}`);
