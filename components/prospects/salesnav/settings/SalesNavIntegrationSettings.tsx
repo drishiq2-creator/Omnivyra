@@ -71,7 +71,7 @@ function Section({ id, anchor, title, testId, children }: { id: string; anchor?:
 const CARD = 'rounded-2xl border border-gray-200 bg-white p-6 shadow-sm';
 
 export default function SalesNavIntegrationSettings({
-  companyId, companyName = null, userName = null, isCompanyAdmin, currentUserId, probe = requestProductExtensionStatus,
+  companyId, companyName = null, userName = null, isCompanyAdmin, canAcceptCompanyAgreements = false, currentUserId, probe = requestProductExtensionStatus,
   pair = pairProductExtension, retryDelaysMs,
 }: SalesNavIntegrationSettingsProps) {
   const [setup, setSetup] = useState<SetupState>({ state: 'loading' });
