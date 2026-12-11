@@ -19,9 +19,9 @@ import { resolveAllowanceActor, type ResolvedAllowanceActor } from '../../servic
 import { AUTHORISED_SUBSCRIPTION_MECHANISMS } from '../../services/salesNav/accountEligibility';
 import { normaliseSeatEvidence, seatEvidenceSubscriptionPort } from '../../services/salesNav/seatEvidence';
 import * as contract from '../../services/salesNav/contract';
-import {
-  SALESNAV_SEAT_ATTESTATION_TEXT, SALESNAV_SEAT_ATTESTATION_TEXT_VERSION, seatAttestationTextSha256,
-} from '../../services/salesNav/seatAttestationText';
+import { seatAttestationText } from '../../services/salesNav/seatAttestationText';
+import catalogueJson from '../../../config/integration-agreements/catalogue.json';
+import { loadAgreementCatalogue } from '../../services/tpig/agreementCatalogue';
 import { seatAttestationHandler, type SeatAttestationDeps } from '../../apiHandlers/salesNav/seatAttestationRoutes';
 import { bindSalesNavMember } from '../../services/salesNav/store';
 import { fakeDb } from '../helpers/salesNavFakeDb';
@@ -37,7 +37,21 @@ const MEMBER_ID = '00000000-0000-4000-8000-00000000dddd';
 const NOW = new Date('2026-12-04T12:00:00Z');
 const CONSENT = '11111111-1111-4111-8111-111111111111';
 const inDays = (d: number) => new Date(NOW.getTime() + d * 86400_000).toISOString();
-const TEXT_HASH = createHash('sha256').update(SALESNAV_SEAT_ATTESTATION_TEXT, 'utf8').digest('hex');
+// SN §3 (NAMED): the wording is the APPROVED SN agreement's seat_attestation section. The repository's SN agreement is a
+// draft, so these cases inject an approved TEST catalogue (version 'v1', the decision double's version).
+const ATT_CAT = loadAgreementCatalogue(catalogueJson as never, [
+  { agreementId: 'tpig-general', kind: 'general', providerKey: null, version: 'g-1', status: 'approved', publishedAt: '2026-12-01T00:00:00.000Z',
+    material: true, title: 'General', sections: [{ heading: 'S', body: 'General terms.' }], scopes: [] },
+  { agreementId: 'provider-salesnav-linkedin_sales_navigator', kind: 'provider', providerKey: 'salesnav:linkedin_sales_navigator', version: 'v1',
+    status: 'approved', publishedAt: '2026-12-01T00:00:00.000Z', material: true, title: 'Sales Navigator (TEST)', scopes: ['page_transfer'],
+    sections: [{ heading: 'Transfer', body: 'Pages are transferred.' },
+      { heading: 'Seat attestation', body: 'I confirm the named account holds a paid Sales Navigator seat our company may use.', role: 'seat_attestation' }] },
+] as never);
+const WORDING = seatAttestationText(ATT_CAT) as { status: 'ok'; text: string; sha256: string; version: string };
+const TEXT_HASH = createHash('sha256').update(WORDING.text, 'utf8').digest('hex');
+const TEXT_VERSION = WORDING.version;
+/** CT D-B: paidThrough is REQUIRED; far beyond every term used here, so the TERM binds (expiries unchanged). */
+const PAID_THROUGH = '2028-12-31';
 
 /** A TPIG decision double (governanceService.decideIntegrationAgreement's shape). */
 const decision = (over: Record<string, unknown> = {}) => ({
@@ -54,12 +68,11 @@ async function env(decide = async () => decision()) {
   const store = { table: db.table, now: () => NOW };
   await bindSalesNavMember({ organizationId: ORG, initiatedBy: 'u' }, 'extension', M1, store);
   await bindSalesNavMember({ organizationId: ORG_B, initiatedBy: 'u2' }, 'extension', MB, store);
-  // SN B1: attestSeat refuses unapproved wording; these cases run with the wording treated as approved (TEST ONLY;
-  // the refusal itself is salesNavApprovalStatusChecks.test.ts)
-  return { db, deps: { ...store, decideAgreement: decide, attestationTextStatus: 'approved' } as any };
+  // SN §3: the wording comes from the injected approved TEST catalogue (the refusal without one: snSeatAttestationSection)
+  return { db, deps: { ...store, decideAgreement: decide, catalogue: ATT_CAT } as any };
 }
 const ATTEST = (over: Record<string, unknown> = {}) => ({
-  organizationId: ORG, memberId: M1, evidenceRef: 'CA-SEAT-1', consentTextVersion: SALESNAV_SEAT_ATTESTATION_TEXT_VERSION, consentTextHash: TEXT_HASH, ...over,
+  organizationId: ORG, memberId: M1, evidenceRef: 'CA-SEAT-1', consentTextVersion: TEXT_VERSION, consentTextHash: TEXT_HASH, paidThrough: PAID_THROUGH, ...over,
 });
 
 describe('the mechanism, the text, the refusal word', () => {
@@ -68,21 +81,23 @@ describe('the mechanism, the text, the refusal word', () => {
     expect((contract as any).SALESNAV_COMPANY_ADMIN_ATTESTATION_MECHANISM).toBe('company_admin_seat_attestation');
     expect(contract.SALESNAV_ALLOWANCE_REFUSALS).toContain('attestation_agreement_lapsed');
   });
-  it('the attestation text is versioned and hashed by the server (PROPOSED wording, not counsel-approved)', () => {
-    expect(SALESNAV_SEAT_ATTESTATION_TEXT_VERSION).toMatch(/^sn-seat-attest-v\d+$/);
-    expect(seatAttestationTextSha256()).toBe(TEXT_HASH);
-    expect(SALESNAV_SEAT_ATTESTATION_TEXT).toMatch(/PROPOSED/);
+  // SN §3 (NAMED): was "PROPOSED wording, sn-seat-attest-v<n>" - now the approved agreement section, hashed by the server
+  it('the attestation text is the agreement section, versioned <agreementVersion>.<12 hex> and hashed by the server', () => {
+    expect(WORDING.status).toBe('ok');
+    expect(TEXT_VERSION).toMatch(/^v1\.[0-9a-f]{12}$/);
+    expect(WORDING.sha256).toBe(TEXT_HASH);
+    expect(WORDING.text).toBe('Seat attestation\n\nI confirm the named account holds a paid Sales Navigator seat our company may use.');
   });
 });
 
 describe('attestSeat: the Company Admin of the OWNING company only (owner (a))', () => {
   it('records the attestation: mechanism, the resolved admin, the TPIG acceptance, the text version + hash, 365 days by default', async () => {
     const e = await env();
-    expect(await attestSeat(await actor('COMPANY_ADMIN'), ATTEST(), e.deps)).toEqual({ ok: true });
+    expect(await attestSeat(await actor('COMPANY_ADMIN'), ATTEST(), e.deps)).toMatchObject({ ok: true });
     expect(e.db.t.salesnav_account_eligibility[0]).toMatchObject({
       organization_id: ORG, member_id: M1, mechanism: 'company_admin_seat_attestation', verified_by: ADMIN_ID, updated_by: ADMIN_ID,
       actor_role: 'company_admin', evidence_ref: 'CA-SEAT-1', expires_at: inDays(365), tpig_consent_record_id: CONSENT,
-      agreement_version: 'v1', consent_text_version: SALESNAV_SEAT_ATTESTATION_TEXT_VERSION, consent_text_hash: TEXT_HASH, revoked_by: null,
+      agreement_version: 'v1', consent_text_version: TEXT_VERSION, consent_text_hash: TEXT_HASH, revoked_by: null,
     });
   });
   it('a Company Admin of ANOTHER company cannot attest (FORBIDDEN), nor a member it does not own (NOT_OWNED)', async () => {
@@ -117,7 +132,7 @@ describe('attestSeat: the Company Admin of the OWNING company only (owner (a))',
     const e = await env(async () => decision({ allowed: false, state: 'unreadable' }));
     expect(await attestSeat(await actor('COMPANY_ADMIN'), ATTEST(), e.deps)).toEqual({ ok: false, error: 'UNREADABLE' });
     const ok = await env(async () => decision({ state: 'current_immaterial_update', agreementVersion: 'v2', acceptedVersion: 'v1' }));
-    expect(await attestSeat(await actor('COMPANY_ADMIN'), ATTEST(), ok.deps)).toEqual({ ok: true });
+    expect(await attestSeat(await actor('COMPANY_ADMIN'), ATTEST(), ok.deps)).toMatchObject({ ok: true });
     expect(ok.db.t.salesnav_account_eligibility[0].agreement_version).toBe('v1');
   });
   it('the text the admin saw must be the server\'s (version AND hash) -> else CONSENT_TEXT_MISMATCH', async () => {
@@ -132,7 +147,7 @@ describe('attestSeat: the Company Admin of the OWNING company only (owner (a))',
     expect(await attestSeat(A, ATTEST({ termDays: 401 }), e.deps)).toEqual({ ok: false, error: 'INVALID' });
     expect(await attestSeat(A, ATTEST({ termDays: 0 }), e.deps)).toEqual({ ok: false, error: 'INVALID' });
     expect(await attestSeat(A, ATTEST({ termDays: 1.5 }), e.deps)).toEqual({ ok: false, error: 'INVALID' });
-    expect(await attestSeat(A, ATTEST({ termDays: 400 }), e.deps)).toEqual({ ok: true });                       // control: the cap itself
+    expect(await attestSeat(A, ATTEST({ termDays: 400 }), e.deps)).toMatchObject({ ok: true });                       // control: the cap itself
     expect(e.db.t.salesnav_account_eligibility[0].expires_at).toBe(inDays(400));
   });
   it('the evidence reference follows the 050 rules (no spaces, no @)', async () => {
@@ -144,7 +159,7 @@ describe('attestSeat: the Company Admin of the OWNING company only (owner (a))',
 describe('owner (b): a Super Admin revoke is STICKY; a Company Admin revoke is not', () => {
   it('a Super Admin revoke cannot be undone by a Company Admin (SUPER_ADMIN_REVOKED); a Super Admin can', async () => {
     const e = await env();
-    expect(await attestSeat(await actor('COMPANY_ADMIN'), ATTEST(), e.deps)).toEqual({ ok: true });
+    expect(await attestSeat(await actor('COMPANY_ADMIN'), ATTEST(), e.deps)).toMatchObject({ ok: true });
     expect(await revokeSeatEvidence(await actor('SUPER_ADMIN'), { organizationId: ORG, memberId: M1 }, e.deps)).toEqual({ ok: true });
     expect(e.db.t.salesnav_account_eligibility[0].revoked_role).toBe('super_admin');
     expect(await attestSeat(await actor('COMPANY_ADMIN'), ATTEST({ evidenceRef: 'CA-SEAT-2' }), e.deps)).toEqual({ ok: false, error: 'SUPER_ADMIN_REVOKED' });
@@ -156,7 +171,7 @@ describe('owner (b): a Super Admin revoke is STICKY; a Company Admin revoke is n
     await attestSeat(await actor('COMPANY_ADMIN'), ATTEST(), e.deps);
     expect(await revokeSeatEvidence(await actor('COMPANY_ADMIN'), { organizationId: ORG, memberId: M1 }, e.deps)).toEqual({ ok: true });
     expect(e.db.t.salesnav_account_eligibility[0].revoked_role).toBe('company_admin');
-    expect(await attestSeat(await actor('COMPANY_ADMIN'), ATTEST({ evidenceRef: 'CA-SEAT-2' }), e.deps)).toEqual({ ok: true });
+    expect(await attestSeat(await actor('COMPANY_ADMIN'), ATTEST({ evidenceRef: 'CA-SEAT-2' }), e.deps)).toMatchObject({ ok: true });
   });
   it('a revoke from BEFORE 060 (no revoked_role; only a Super Admin could revoke then) is sticky too', async () => {
     const e = await env();
@@ -165,7 +180,7 @@ describe('owner (b): a Super Admin revoke is STICKY; a Company Admin revoke is n
     expect(await attestSeat(await actor('COMPANY_ADMIN'), ATTEST({ evidenceRef: 'CA-NEW' }), e.deps)).toEqual({ ok: false, error: 'SUPER_ADMIN_REVOKED' });
     // control: the same row revoked by a Company Admin is re-attestable
     Object.assign(e.db.t.salesnav_account_eligibility[0], { revoked_role: 'company_admin' });
-    expect(await attestSeat(await actor('COMPANY_ADMIN'), ATTEST({ evidenceRef: 'CA-NEW' }), e.deps)).toEqual({ ok: true });
+    expect(await attestSeat(await actor('COMPANY_ADMIN'), ATTEST({ evidenceRef: 'CA-NEW' }), e.deps)).toMatchObject({ ok: true });
   });
   it('G F-5: a Company Admin re-revoke of a Super-Admin-revoked record writes NOTHING (the revoker attribution is kept)', async () => {
     const e = await env();
@@ -186,7 +201,7 @@ describe('owner (b): a Super Admin revoke is STICKY; a Company Admin revoke is n
   });
   it('G60-1: CA revokes -> a Super Admin revokes the SAME revoked record -> now STICKY: the CA re-attest with CA-2 is SUPER_ADMIN_REVOKED, nothing written', async () => {
     const e = await env();
-    expect(await attestSeat(await actor('COMPANY_ADMIN'), ATTEST({ evidenceRef: 'CA-1' }), e.deps)).toEqual({ ok: true });
+    expect(await attestSeat(await actor('COMPANY_ADMIN'), ATTEST({ evidenceRef: 'CA-1' }), e.deps)).toMatchObject({ ok: true });
     expect(await revokeSeatEvidence(await actor('COMPANY_ADMIN'), { organizationId: ORG, memberId: M1 }, e.deps)).toEqual({ ok: true });
     expect(e.db.t.salesnav_account_eligibility[0]).toMatchObject({ revoked_by: ADMIN_ID, revoked_role: 'company_admin' });
     // the Super Admin's revoke of an already-revoked record is WRITTEN (never short-circuited) and becomes a Super Admin revoke
@@ -199,11 +214,11 @@ describe('owner (b): a Super Admin revoke is STICKY; a Company Admin revoke is n
     const c = await env();
     await attestSeat(await actor('COMPANY_ADMIN'), ATTEST({ evidenceRef: 'CA-1' }), c.deps);
     await revokeSeatEvidence(await actor('COMPANY_ADMIN'), { organizationId: ORG, memberId: M1 }, c.deps);
-    expect(await attestSeat(await actor('COMPANY_ADMIN'), ATTEST({ evidenceRef: 'CA-2' }), c.deps)).toEqual({ ok: true });
+    expect(await attestSeat(await actor('COMPANY_ADMIN'), ATTEST({ evidenceRef: 'CA-2' }), c.deps)).toMatchObject({ ok: true });
   });
   it('G60D2-2: the SAME user revokes as Company Admin, then re-revokes as Super Admin -> escalated (sticky): a CA re-attest is SUPER_ADMIN_REVOKED', async () => {
     const e = await env();
-    expect(await attestSeat(await actor('COMPANY_ADMIN'), ATTEST({ evidenceRef: 'CA-1' }), e.deps)).toEqual({ ok: true });
+    expect(await attestSeat(await actor('COMPANY_ADMIN'), ATTEST({ evidenceRef: 'CA-1' }), e.deps)).toMatchObject({ ok: true });
     expect(await revokeSeatEvidence(await actor('COMPANY_ADMIN'), { organizationId: ORG, memberId: M1 }, e.deps)).toEqual({ ok: true });
     // the same user id, now acting as a Super Admin: revoked_by does not change, the role must still escalate
     expect(await revokeSeatEvidence(await actor('SUPER_ADMIN', ORG, ADMIN_ID), { organizationId: ORG, memberId: M1 }, e.deps)).toEqual({ ok: true });
@@ -259,7 +274,7 @@ describe('a reference used under EITHER mechanism is never reused (prior_refs is
   it('super SA-1 -> company CA-1 -> super SA-1 refused; -> company SA-1 refused; same-ref un-revoke refused', async () => {
     const e = await env();
     expect(await recordSeatEvidence(await actor('SUPER_ADMIN'), { organizationId: ORG, memberId: M1, evidenceRef: 'SA-1', expiresAt: inDays(30) }, e.deps)).toEqual({ ok: true });
-    expect(await attestSeat(await actor('COMPANY_ADMIN'), ATTEST({ evidenceRef: 'CA-1' }), e.deps)).toEqual({ ok: true });
+    expect(await attestSeat(await actor('COMPANY_ADMIN'), ATTEST({ evidenceRef: 'CA-1' }), e.deps)).toMatchObject({ ok: true });
     expect(await recordSeatEvidence(await actor('SUPER_ADMIN'), { organizationId: ORG, memberId: M1, evidenceRef: 'SA-1', expiresAt: inDays(60) }, e.deps)).toEqual({ ok: false, error: 'NEW_EVIDENCE_REQUIRED' });
     expect(await attestSeat(await actor('COMPANY_ADMIN'), ATTEST({ evidenceRef: 'SA-1' }), e.deps)).toEqual({ ok: false, error: 'NEW_EVIDENCE_REQUIRED' });
     await revokeSeatEvidence(await actor('COMPANY_ADMIN'), { organizationId: ORG, memberId: M1 }, e.deps);
@@ -278,11 +293,12 @@ describe('the read and the adapter: an attestation counts only on an ACTIVE, CUR
     expect(await readMemberSubscriptionEligibility(ORG, M1, e.deps)).toEqual({
       state: 'verified', mechanism: 'company_admin_seat_attestation', verifiedAt: NOW.toISOString(), expiresAt: inDays(365),
       evidenceRef: 'CA-SEAT-1', tpigConsentRecordId: CONSENT, agreementVersion: 'v1',
+      consentTextVersion: TEXT_VERSION,          // SN §3 (NAMED): the attestation also carries the WORDING version it was made under
     });
   });
   it('adapter: the acceptance it relies on is the current one -> verified', async () => {
     const e = await attested();
-    const port = seatEvidenceSubscriptionPort(e.deps, undefined, async () => decision() as any);
+    const port = seatEvidenceSubscriptionPort(e.deps, undefined, async () => decision() as any, ATT_CAT);
     expect(await port.readMemberSubscriptionEligibility(ORG, M1)).toMatchObject({ state: 'verified', mechanism: 'company_admin_seat_attestation', evidenceRef: 'CA-SEAT-1' });
   });
   it.each([
@@ -292,23 +308,23 @@ describe('the read and the adapter: an attestation counts only on an ACTIVE, CUR
     ['the accepted version differs from the attested one', { acceptedVersion: 'v3' }],
   ])('adapter: %s -> unverified, reason attestation_agreement_lapsed (never verified)', async (_l, over) => {
     const e = await attested();
-    const port = seatEvidenceSubscriptionPort(e.deps, undefined, async () => decision(over) as any);
+    const port = seatEvidenceSubscriptionPort(e.deps, undefined, async () => decision(over) as any, ATT_CAT);
     const a = await port.readMemberSubscriptionEligibility(ORG, M1);
     expect(a).toMatchObject({ state: 'unverified', mechanism: 'company_admin_seat_attestation', reason: 'attestation_agreement_lapsed' });
     expect(normaliseSeatEvidence(a as any, NOW).state).toBe('unverified');
   });
   it('adapter: an unreadable TPIG decision -> unreadable (never verified)', async () => {
     const e = await attested();
-    const port = seatEvidenceSubscriptionPort(e.deps, undefined, async () => decision({ allowed: false, state: 'unreadable' }) as any);
+    const port = seatEvidenceSubscriptionPort(e.deps, undefined, async () => decision({ allowed: false, state: 'unreadable' }) as any, ATT_CAT);
     expect((await port.readMemberSubscriptionEligibility(ORG, M1)).state).toBe('unreadable');
-    const thrown = seatEvidenceSubscriptionPort(e.deps, undefined, async () => { throw new Error('ledger down'); });
+    const thrown = seatEvidenceSubscriptionPort(e.deps, undefined, async () => { throw new Error('ledger down'); }, ATT_CAT);
     expect((await thrown.readMemberSubscriptionEligibility(ORG, M1)).state).toBe('unreadable');
   });
   it('adapter control: Super Admin evidence never consults TPIG', async () => {
     const e = await env();
     await recordSeatEvidence(await actor('SUPER_ADMIN'), { organizationId: ORG, memberId: M1, evidenceRef: 'SA-1', expiresAt: inDays(30) }, e.deps);
     const decide = jest.fn(async () => decision({ allowed: false, state: 'withdrawn' }) as any);
-    const port = seatEvidenceSubscriptionPort(e.deps, undefined, decide);
+    const port = seatEvidenceSubscriptionPort(e.deps, undefined, decide, ATT_CAT);
     expect(await port.readMemberSubscriptionEligibility(ORG, M1)).toMatchObject({ state: 'verified', mechanism: 'super_admin_seat_evidence' });
     expect(decide).not.toHaveBeenCalled();
   });
@@ -330,14 +346,14 @@ async function routeEnv(role: 'SUPER_ADMIN' | 'COMPANY_ADMIN' | 'CONTENT_CREATOR
     userCompanyRole: async () => ({ role: role as never, userId: role ? (role === 'SUPER_ADMIN' ? SUPER_ID : org === ORG ? ADMIN_ID : ADMIN_B_ID) : null }),
     decideAgreement: decide as never,
     rateLimit: async () => true,
-    attestationTextStatus: 'approved',                                // SN B1: TEST ONLY (see env above)
+    catalogue: ATT_CAT,                                               // SN §3: the approved TEST catalogue (see env above)
   };
   return { ...e, deps };
 }
 const post = async (deps: SeatAttestationDeps, body: Record<string, unknown>, query?: Record<string, string>) => {
   const c = call('POST', { memberId: M1, ...body }, query); await seatAttestationHandler(c.req, c.res, deps); return c.res;
 };
-const attestBody = (over: Record<string, unknown> = {}) => ({ action: 'attest', evidenceRef: 'CA-SEAT-1', consentTextVersion: SALESNAV_SEAT_ATTESTATION_TEXT_VERSION, consentTextHash: TEXT_HASH, ...over });
+const attestBody = (over: Record<string, unknown> = {}) => ({ action: 'attest', evidenceRef: 'CA-SEAT-1', consentTextVersion: TEXT_VERSION, consentTextHash: TEXT_HASH, paidThrough: PAID_THROUGH, ...over });
 
 describe('POST/GET /api/salesnav/seat-attestation (company admins only)', () => {
   it('a Company Admin attests -> 200 verified (the role in the body is ignored)', async () => {
@@ -398,7 +414,7 @@ describe('POST/GET /api/salesnav/seat-attestation (company admins only)', () => 
     expect(c.res._status).toBe(200);
     expect(c.res._json.members.find((m: any) => m.memberId === M1)).toMatchObject({ state: 'verified', mechanism: 'company_admin_seat_attestation', evidenceRef: 'CA-SEAT-1' });
     expect(c.res._json.agreement).toEqual({ accepted: true, state: 'current', agreementVersion: 'v1' });
-    expect(c.res._json.attestationText).toEqual({ version: SALESNAV_SEAT_ATTESTATION_TEXT_VERSION, text: SALESNAV_SEAT_ATTESTATION_TEXT, sha256: TEXT_HASH });
+    expect(c.res._json.attestationText).toEqual({ version: TEXT_VERSION, text: WORDING.text, sha256: TEXT_HASH });
     expect(c.res._json.defaults).toEqual({ termDays: 365, maxTermDays: 400 });
   });
   it('an unknown action -> 400; another method -> 405; a missing companyId -> 400', async () => {

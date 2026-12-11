@@ -48,20 +48,30 @@ describe('the Team seats panel', () => {
     expect(screen.getByTestId(`team-seat-${M2}-state`)).toHaveTextContent(/not attested/i);
     expect(screen.getByTestId('team-seats-attestation-text')).toHaveTextContent('PROPOSED attestation wording for the test.');
   });
-  it('attest: disabled until a reference AND the confirmation; then it sends the text version + hash it showed, 365 days by default', async () => {
+  // SN §3 / CT D-B (NAMED): attest also needs the seat's PAID-THROUGH date, sends it, and reports which limit applied
+  it('attest: disabled until a reference, the paid-through date AND the confirmation; sends them with the text version + hash, 365 days by default', async () => {
     const posted: Array<Record<string, unknown>> = [];
-    serve(json(200, listing()), (b) => { posted.push(b); return json(200, { ok: true, eligibility: { state: 'verified' } }); });
+    serve(json(200, listing()), (b) => { posted.push(b); return json(200, { ok: true, attestation: { expiresAt: '2027-03-31T23:59:59.999Z', bindingLimit: 'paid_through', paidThrough: '2027-03-31' }, eligibility: { state: 'verified' } }); });
     render(<SalesNavTeamSeatsPanel companyId={COMPANY} />);
     const btn = await screen.findByTestId(`team-seat-${M2}-attest`);
     expect(btn).toBeDisabled();
     fireEvent.change(screen.getByTestId(`team-seat-${M2}-ref`), { target: { value: 'TICKET-77' } });
-    expect(btn).toBeDisabled();                                                                         // not confirmed yet
     fireEvent.click(screen.getByTestId(`team-seat-${M2}-confirm`));
+    expect(btn).toBeDisabled();                                                                         // no paid-through date yet
+    fireEvent.change(screen.getByTestId(`team-seat-${M2}-paid-through`), { target: { value: '2027-03-31' } });
     expect(btn).not.toBeDisabled();
     fireEvent.click(btn);
     await waitFor(() => expect(posted).toHaveLength(1));
-    expect(posted[0]).toEqual({ action: 'attest', memberId: M2, evidenceRef: 'TICKET-77', termDays: 365, consentTextVersion: 'sn-seat-attest-v1', consentTextHash: SHA });
+    expect(posted[0]).toEqual({ action: 'attest', memberId: M2, evidenceRef: 'TICKET-77', termDays: 365, paidThrough: '2027-03-31', consentTextVersion: 'sn-seat-attest-v1', consentTextHash: SHA });
+    expect(await screen.findByTestId('team-seats-result')).toHaveTextContent(/paid-through date \(2027-03-31\) decided this/);
     expect(mockApiFetch.mock.calls.filter((c) => (c[1]?.method ?? 'GET') === 'GET').length).toBeGreaterThanOrEqual(2);   // re-read
+  });
+  it('SN §3: no approved agreement section (attestationText null) -> no wording, no attest control; it says why', async () => {
+    serve(json(200, listing({ attestationText: null, attestationTextUnavailable: 'agreement_not_approved' })));
+    render(<SalesNavTeamSeatsPanel companyId={COMPANY} />);
+    expect(await screen.findByTestId('team-seats-text-unavailable')).toHaveTextContent(/not approved yet, so seats cannot be attested/);
+    expect(screen.queryByTestId('team-seats-attestation-text')).toBeNull();
+    expect(screen.queryByTestId(`team-seat-${M2}-attest`)).toBeNull();
   });
   it('the agreement is not accepted -> no attest control; it says what to do first', async () => {
     serve(json(200, listing({ agreement: { accepted: false, state: 'withdrawn', agreementVersion: null } })));
@@ -73,10 +83,13 @@ describe('the Team seats panel', () => {
     ['SUPER_ADMIN_REVOKED', 409, /revoked by Omnivyra/i],
     ['NEW_EVIDENCE_REQUIRED', 422, /new evidence reference/i],
     ['AGREEMENT_NOT_ACCEPTED', 409, /accept the current Sales Navigator agreement/i],
+    ['EVIDENCE_NOT_RECORDED', 503, /could not be recorded, so nothing was attested/i],
+    ['ATTESTATION_TEXT_UNAVAILABLE', 409, /not approved yet, so seats cannot be attested/i],
   ])('a %s answer is explained', async (code, status, text) => {
     serve(json(200, listing()), () => json(status as number, { error: code }));
     render(<SalesNavTeamSeatsPanel companyId={COMPANY} />);
     fireEvent.change(await screen.findByTestId(`team-seat-${M2}-ref`), { target: { value: 'TICKET-78' } });
+    fireEvent.change(screen.getByTestId(`team-seat-${M2}-paid-through`), { target: { value: '2027-12-31' } });
     fireEvent.click(screen.getByTestId(`team-seat-${M2}-confirm`));
     fireEvent.click(screen.getByTestId(`team-seat-${M2}-attest`));
     expect(await screen.findByTestId('team-seats-error')).toHaveTextContent(text);

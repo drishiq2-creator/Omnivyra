@@ -26,9 +26,8 @@ import {
   canonicalMemberId, DEFAULT_SALESNAV_ACCOUNT_DAILY_ALLOWANCE, SALESNAV_ACCOUNT_DAILY_CEILING, SALESNAV_COMPANY_ADMIN_ATTESTATION_MECHANISM,
   SALESNAV_ELIGIBILITY_MECHANISM,
 } from './contract';
-import {
-  SALESNAV_SEAT_ATTESTATION_TEXT_STATUS, SALESNAV_SEAT_ATTESTATION_TEXT_VERSION, seatAttestationTextApproved, seatAttestationTextSha256,
-} from './seatAttestationText';
+import { seatAttestationText } from './seatAttestationText';
+import type { AgreementCatalogue } from '../tpig/agreementCatalogue';
 import type { TpigDecision } from '../tpig/governanceService';
 import type { SalesNavStoreDeps } from './store';
 import { isResolvedAllowanceActor, type ResolvedAllowanceActor } from './allowanceActor';
@@ -275,6 +274,8 @@ export interface MemberSubscriptionEligibility {
   /** 060: ONLY on a Company Admin attestation - the TPIG acceptance it was made under (the adapter re-checks it). */
   readonly tpigConsentRecordId?: string;
   readonly agreementVersion?: string;
+  /** §3: ONLY on a Company Admin attestation - the attestation WORDING version it was made under (the adapter re-checks it). */
+  readonly consentTextVersion?: string;
 }
 
 /**
@@ -291,7 +292,7 @@ export async function readMemberSubscriptionEligibility(org: string, memberId: s
   const table = deps.table ?? ownedDbTable;
   let r: Array<Record<string, unknown>> | null;
   try {
-    r = rows(await table(ELIGIBILITY).select('mechanism, evidence_ref, verified_at, expires_at, revoked_at, tpig_consent_record_id, agreement_version')
+    r = rows(await table(ELIGIBILITY).select('mechanism, evidence_ref, verified_at, expires_at, revoked_at, tpig_consent_record_id, agreement_version, consent_text_version')
       .eq('organization_id', org).eq('member_id', member).eq('provider', PROVIDER).eq('product', PRODUCT).limit(1));
   } catch { r = null; }
   if (!r) return unreadable;
@@ -315,7 +316,8 @@ export async function readMemberSubscriptionEligibility(org: string, memberId: s
   };
   // a Super Admin row keeps its exact 050 shape; an attestation adds the acceptance it relies on
   return company
-    ? { ...base, mechanism: SALESNAV_COMPANY_ADMIN_ATTESTATION_MECHANISM, tpigConsentRecordId: String(row.tpig_consent_record_id), agreementVersion: String(row.agreement_version) }
+    ? { ...base, mechanism: SALESNAV_COMPANY_ADMIN_ATTESTATION_MECHANISM, tpigConsentRecordId: String(row.tpig_consent_record_id), agreementVersion: String(row.agreement_version),
+      ...(typeof row.consent_text_version === 'string' ? { consentTextVersion: row.consent_text_version } : {}) }
     : { ...base, mechanism: SALESNAV_ELIGIBILITY_MECHANISM };
 }
 
@@ -499,12 +501,28 @@ export async function reconcileAllowance(org: string, day: string, deps: SalesNa
 export type DecideAgreement = (req: { organizationId: string; providerKey: string }) => Promise<TpigDecision>;
 const defaultDecideAgreement: DecideAgreement = async (req) => (await import('../tpig/governanceService')).decideIntegrationAgreement(req);
 
-export type AttestResult = AllowanceResult | {
-  readonly ok: false;
-  readonly error: 'NO_RECORD' | 'NEW_EVIDENCE_REQUIRED' | 'EVIDENCE_HISTORY_FULL' | 'SUPER_ADMIN_REVOKED' | 'AGREEMENT_NOT_ACCEPTED' | 'CONSENT_TEXT_MISMATCH'
-    /** SN B1: the attestation wording is not counsel-approved (seatAttestationText status), so nothing is attested. */
-    | 'ATTESTATION_TEXT_NOT_APPROVED';
-};
+/** §3 / CT D-B: which limit decided expires_at - the chosen term, or the seat's paid-through date (never outlasted). */
+export type AttestationBindingLimit = 'term' | 'paid_through';
+export type AttestResult =
+  | { readonly ok: true; readonly expiresAt: string; readonly bindingLimit: AttestationBindingLimit; readonly paidThrough: string }
+  | Exclude<AllowanceResult, { readonly ok: true }>
+  | {
+    readonly ok: false;
+    readonly error: 'NO_RECORD' | 'NEW_EVIDENCE_REQUIRED' | 'EVIDENCE_HISTORY_FULL' | 'SUPER_ADMIN_REVOKED' | 'AGREEMENT_NOT_ACCEPTED' | 'CONSENT_TEXT_MISMATCH'
+      /** §3: no approved, non-placeholder SN agreement section to attest to (draft / missing / unreadable) - nothing attested. */
+      | 'ATTESTATION_TEXT_UNAVAILABLE'
+      /** CT D-B: the paid-through evidence row could not be written - the attestation is refused (never a seat without it). */
+      | 'EVIDENCE_NOT_RECORDED';
+  };
+
+/** CT D-B: a calendar date YYYY-MM-DD that really exists (no 02-30), as the UTC end of that day. null = not one. */
+function paidThroughEnd(v: unknown): Date | null {
+  if (typeof v !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(v)) return null;
+  const [y, m, d] = v.split('-').map(Number);
+  const end = new Date(Date.UTC(y, m - 1, d, 23, 59, 59, 999));
+  if (end.getUTCFullYear() !== y || end.getUTCMonth() !== m - 1 || end.getUTCDate() !== d) return null;
+  return end;
+}
 
 /**
  * Company Admin of the OWNING company: attest (or renew, mustExist) that a linked account holds a Sales Navigator
@@ -518,22 +536,29 @@ export type AttestResult = AllowanceResult | {
  */
 export async function attestSeat(
   actor: AllowanceActor,
-  input: { organizationId: string; memberId: string; evidenceRef: string; consentTextVersion: string; consentTextHash: string; termDays?: number; mustExist?: boolean },
-  deps: SalesNavStoreDeps & { decideAgreement?: DecideAgreement; attestationTextStatus?: string } = {},
+  input: {
+    organizationId: string; memberId: string; evidenceRef: string; consentTextVersion: string; consentTextHash: string; termDays?: number;
+    /** CT D-B (legal gap G1): REQUIRED - the seat's paid-through date, YYYY-MM-DD, today or later (UTC). */
+    paidThrough?: string; mustExist?: boolean;
+  },
+  deps: SalesNavStoreDeps & { decideAgreement?: DecideAgreement; /** Tests only: the agreement catalogue (default: the repository's). */ catalogue?: AgreementCatalogue } = {},
 ): Promise<AttestResult> {
   if (!okActor(actor) || actor.role !== 'company_admin' || actor.organizationId !== input?.organizationId) return fail('FORBIDDEN');
-  // SN B1: draft / proposed wording is never attested to (owner brief 2026-12-08 §4: no draft or unapproved text).
-  // Before any read or write. Deliberately blocks every Company Admin attestation until counsel approves the wording;
-  // the Super Admin seat-evidence path (recordSeatEvidence) does not use this text and is unaffected.
-  if (!seatAttestationTextApproved(deps.attestationTextStatus ?? SALESNAV_SEAT_ATTESTATION_TEXT_STATUS)) {
-    return { ok: false, error: 'ATTESTATION_TEXT_NOT_APPROVED' };
-  }
+  // §3 (SN B1 kept): the wording is the APPROVED, non-placeholder SN agreement's seat_attestation section - a draft /
+  // placeholder / missing section / unreadable catalogue is never attested to. Before any read or write. The Super Admin
+  // seat-evidence path (recordSeatEvidence) does not use this text and is unaffected.
+  const wording = seatAttestationText(deps.catalogue);
+  if (wording.status !== 'ok') return { ok: false, error: 'ATTESTATION_TEXT_UNAVAILABLE' };
   const member = canonicalMemberId(input.memberId);
   if (!member || typeof input.organizationId !== 'string' || !UUID.test(input.organizationId)) return fail('INVALID');
   if (typeof input.evidenceRef !== 'string' || !EVIDENCE_REF.test(input.evidenceRef)) return fail('INVALID');
   const termDays = input.termDays === undefined ? DEFAULT_SEAT_ATTESTATION_DAYS : input.termDays;
   if (!isInt(termDays, 1, MAX_SEAT_EVIDENCE_DAYS)) return fail('INVALID');
-  if (input.consentTextVersion !== SALESNAV_SEAT_ATTESTATION_TEXT_VERSION || input.consentTextHash !== seatAttestationTextSha256()) {
+  const now0 = (deps.now ?? (() => new Date()))();
+  // CT D-B: the paid-through date is REQUIRED, a real date, and not in the past (UTC calendar day)
+  const paidEnd = paidThroughEnd(input.paidThrough);
+  if (!paidEnd || paidEnd.getTime() < now0.getTime()) return fail('INVALID');
+  if (input.consentTextVersion !== wording.version || input.consentTextHash !== wording.sha256) {
     return { ok: false, error: 'CONSENT_TEXT_MISMATCH' };
   }
   const owned = await owns(input.organizationId, member, deps);
@@ -546,8 +571,12 @@ export async function attestSeat(
   if (!d || typeof d !== 'object' || d.state === 'unreadable') return fail('UNREADABLE');
   if (d.allowed !== true || typeof d.consentRecordId !== 'string' || !UUID.test(d.consentRecordId)
     || typeof d.acceptedVersion !== 'string' || !d.acceptedVersion) return { ok: false, error: 'AGREEMENT_NOT_ACCEPTED' };
-  const now = (deps.now ?? (() => new Date()))();
+  const now = now0;
   const table = deps.table ?? ownedDbTable;
+  // CT D-B: the attestation never outlasts the seat's paid-through date - the EARLIER limit binds
+  const termEnd = new Date(now.getTime() + termDays * 86400_000);
+  const bindingLimit: AttestationBindingLimit = paidEnd.getTime() < termEnd.getTime() ? 'paid_through' : 'term';
+  const expiresAt = (bindingLimit === 'paid_through' ? paidEnd : termEnd).toISOString();
   try {
     const existing = rows(await table(ELIGIBILITY).select('member_id, mechanism, evidence_ref, revoked_by, revoked_role, prior_refs')
       .eq('organization_id', input.organizationId).eq('member_id', member).eq('provider', PROVIDER).eq('product', PRODUCT).limit(1));
@@ -566,17 +595,31 @@ export async function attestSeat(
         return { ok: false, error: 'NEW_EVIDENCE_REQUIRED' };
       }
     }
+    // CT D-B: the EVIDENCE first - which limit bound and the paid-through date, in audit_events, in this request. A failed
+    // write refuses the attestation (no attested seat without its evidence; nothing below runs). PL-267 moves the
+    // paid-through date into its own column + CHECK before GA.
+    try {
+      const a = await table('audit_events').insert({
+        company_id: input.organizationId, actor_user_id: actor.userId, actor_type: 'user', action: 'salesnav.seat_attestation.recorded',
+        resource_type: 'salesnav_account_eligibility', resource_id: null, severity: 'info',
+        metadata: {
+          member_id: member, evidence_ref: input.evidenceRef, paid_through: input.paidThrough, term_days: termDays, binding_limit: bindingLimit,
+          expires_at: expiresAt, consent_text_version: wording.version, agreement_version: d.acceptedVersion, tpig_consent_record_id: d.consentRecordId,
+        },
+      }) as DbResult;
+      if (!a || a.error) return { ok: false, error: 'EVIDENCE_NOT_RECORDED' };
+    } catch { return { ok: false, error: 'EVIDENCE_NOT_RECORDED' }; }
     const patch = {
       mechanism: SALESNAV_COMPANY_ADMIN_ATTESTATION_MECHANISM, verified_by: actor.userId, evidence_ref: input.evidenceRef,
-      verified_at: now.toISOString(), expires_at: new Date(now.getTime() + termDays * 86400_000).toISOString(),
+      verified_at: now.toISOString(), expires_at: expiresAt,
       revoked_at: null, revoked_by: null, tpig_consent_record_id: d.consentRecordId, agreement_version: d.acceptedVersion,
-      consent_text_version: SALESNAV_SEAT_ATTESTATION_TEXT_VERSION, consent_text_hash: seatAttestationTextSha256(), ...stamp(actor),
+      consent_text_version: wording.version, consent_text_hash: wording.sha256, ...stamp(actor),
     };
     const r = existing.length
       ? await table(ELIGIBILITY).update(patch).eq('organization_id', input.organizationId).eq('member_id', member)
         .eq('provider', PROVIDER).eq('product', PRODUCT) as DbResult
       : await table(ELIGIBILITY).insert({ organization_id: input.organizationId, member_id: member, provider: PROVIDER, product: PRODUCT, ...patch }) as DbResult;
     if (r.error) return eligibilityWriteError(r.error);
-    return { ok: true };
+    return { ok: true, expiresAt, bindingLimit, paidThrough: input.paidThrough as string };
   } catch { return fail('WRITE_FAILED'); }
 }

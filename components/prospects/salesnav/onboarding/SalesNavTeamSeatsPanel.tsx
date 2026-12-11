@@ -5,7 +5,10 @@
  *
  *  - the wording comes FROM the server; the panel sends back only its version and sha256, and the server re-checks both
  *  - no attest control while the company's Sales Navigator agreement acceptance is not active and current
- *  - attest needs an evidence reference AND the confirmation; the term is 365 days unless chosen (max 400)
+ *  - §3: the wording is the approved Sales Navigator agreement's seat attestation section; while there is none (a draft or
+ *    unapproved agreement) NO attest control is shown
+ *  - attest needs an evidence reference, the seat's PAID-THROUGH date (CT D-B) AND the confirmation; the term is 365 days
+ *    unless chosen (max 400) and never outlasts the paid-through date - the server reports which limit applied
  *  - a failed read says so; it is never shown as "no accounts"
  */
 import React, { useCallback, useEffect, useState } from 'react';
@@ -18,7 +21,9 @@ type Member = {
 type Listing = {
   members: Member[];
   agreement: { accepted: boolean; state: string; agreementVersion: string | null };
-  attestationText: { version: string; text: string; sha256: string };
+  /** §3: null while no approved agreement section exists (attestationTextUnavailable names why). */
+  attestationText: { version: string; text: string; sha256: string } | null;
+  attestationTextUnavailable?: string;
   defaults: { termDays: number; maxTermDays: number };
 };
 
@@ -27,11 +32,12 @@ const ERROR_TEXT: Record<string, string> = {
   NEW_EVIDENCE_REQUIRED: 'This reference was used before for this account. Give a new evidence reference.',
   AGREEMENT_NOT_ACCEPTED: 'Accept the current Sales Navigator agreement for your company first.',
   CONSENT_TEXT_MISMATCH: 'The attestation wording changed. Reload the page and read it again.',
-  ATTESTATION_TEXT_NOT_APPROVED: 'The attestation wording is awaiting final approval by Omnivyra, so seats cannot be attested yet. Omnivyra can still record seat evidence.',
+  ATTESTATION_TEXT_UNAVAILABLE: 'The Sales Navigator agreement with the attestation wording is not approved yet, so seats cannot be attested. Omnivyra can still record seat evidence.',
+  EVIDENCE_NOT_RECORDED: 'The attestation could not be recorded, so nothing was attested. Try again in a moment.',
   NOT_OWNED: 'This LinkedIn account is no longer linked to your company.',
   NO_RECORD: 'There is no seat record to renew for this account.',
   EVIDENCE_HISTORY_FULL: 'This account has too many past references. Contact Omnivyra support.',
-  INVALID: 'Check the evidence reference (no spaces, no @) and the number of days.',
+  INVALID: 'Check the evidence reference (no spaces, no @), the number of days and the paid-through date (today or later).',
   FORBIDDEN: 'Only a Company Admin of this company can attest seats.',
 };
 const READ_ERROR = 'The team seats could not be read. Try again in a moment.';
@@ -46,6 +52,8 @@ export default function SalesNavTeamSeatsPanel({ companyId }: { companyId: strin
   const [busy, setBusy] = useState<string | null>(null);
   const [ref, setRef] = useState<Record<string, string>>({});
   const [days, setDays] = useState<Record<string, string>>({});
+  const [paid, setPaid] = useState<Record<string, string>>({});
+  const [result, setResult] = useState<string | null>(null);
   const [confirmed, setConfirmed] = useState<Record<string, boolean>>({});
   const url = `/api/salesnav/seat-attestation?companyId=${encodeURIComponent(companyId)}`;
 
@@ -67,16 +75,23 @@ export default function SalesNavTeamSeatsPanel({ companyId }: { companyId: strin
         try { code = String(((await r.json()) as { error?: unknown }).error ?? ''); } catch { /* no body */ }
         setError(ERROR_TEXT[code] ?? 'That did not work. Try again in a moment.');
       } else {
-        setRef((x) => ({ ...x, [memberId]: '' })); setConfirmed((x) => ({ ...x, [memberId]: false }));
+        setRef((x) => ({ ...x, [memberId]: '' })); setConfirmed((x) => ({ ...x, [memberId]: false })); setPaid((x) => ({ ...x, [memberId]: '' }));
+        // CT D-B: say which limit decided the expiry
+        try {
+          const a = ((await r.json()) as { attestation?: { expiresAt: string; bindingLimit: string; paidThrough: string } }).attestation;
+          setResult(a ? `Attested until ${day(a.expiresAt)} - ${a.bindingLimit === 'paid_through' ? `the seat's paid-through date (${a.paidThrough})` : 'the chosen number of days'} decided this.` : null);
+        } catch { setResult(null); }
       }
       await load();
     } catch { setError('That did not work. Try again in a moment.'); } finally { setBusy(null); }
   };
 
   const attest = (m: Member, d: Listing) => {
+    if (!d.attestationText) return Promise.resolve();
     const termDays = days[m.memberId] ? Number(days[m.memberId]) : d.defaults.termDays;
     return send(m.memberId, {
       action: m.state === 'unverified' ? 'attest' : 'renew', evidenceRef: (ref[m.memberId] ?? '').trim(), termDays,
+      paidThrough: paid[m.memberId] ?? '',
       consentTextVersion: d.attestationText.version, consentTextHash: d.attestationText.sha256,
     });
   };
@@ -84,8 +99,9 @@ export default function SalesNavTeamSeatsPanel({ companyId }: { companyId: strin
   return (
     <section className="mt-4 rounded border border-gray-200 p-3" data-testid="team-seats">
       <h3 className="font-semibold">Team seats</h3>
-      <p className="text-sm text-gray-600">Attest which of your team&apos;s linked LinkedIn accounts hold a Sales Navigator seat. Each attestation lasts 365 days unless you choose fewer (at most 400).</p>
+      <p className="text-sm text-gray-600">Attest which of your team&apos;s linked LinkedIn accounts hold a Sales Navigator seat. Each attestation lasts 365 days unless you choose fewer (at most 400), and never beyond the seat&apos;s paid-through date.</p>
       {error && <p role="alert" className="text-sm text-red-700" data-testid="team-seats-error">{error}</p>}
+      {result && <p role="status" className="text-sm text-green-700" data-testid="team-seats-result">{result}</p>}
       {data && (
         <>
           {!data.agreement.accepted && (
@@ -93,15 +109,21 @@ export default function SalesNavTeamSeatsPanel({ companyId }: { companyId: strin
               Accept the current Sales Navigator agreement first. Until then no seat can be attested, and existing attestations do not count.
             </p>
           )}
-          <details className="mt-2 text-sm">
-            <summary>What you confirm (wording {data.attestationText.version})</summary>
-            <p className="whitespace-pre-line" data-testid="team-seats-attestation-text">{data.attestationText.text}</p>
-          </details>
+          {data.attestationText ? (
+            <details className="mt-2 text-sm">
+              <summary>What you confirm (wording {data.attestationText.version})</summary>
+              <p className="whitespace-pre-line" data-testid="team-seats-attestation-text">{data.attestationText.text}</p>
+            </details>
+          ) : (
+            <p className="mt-2 text-sm text-amber-700" data-testid="team-seats-text-unavailable">
+              The Sales Navigator agreement with the attestation wording is not approved yet, so seats cannot be attested. Omnivyra can still record seat evidence.
+            </p>
+          )}
           {data.members.length === 0 && <p className="text-sm">No linked LinkedIn accounts yet.</p>}
           <ul className="mt-2 space-y-2">
             {data.members.map((m) => {
-              const canAttest = data.agreement.accepted && m.state !== 'unreadable';
-              const ready = !!(ref[m.memberId] ?? '').trim() && confirmed[m.memberId] === true && busy !== m.memberId;
+              const canAttest = data.agreement.accepted && !!data.attestationText && m.state !== 'unreadable';
+              const ready = !!(ref[m.memberId] ?? '').trim() && /^\d{4}-\d{2}-\d{2}$/.test(paid[m.memberId] ?? '') && confirmed[m.memberId] === true && busy !== m.memberId;
               return (
                 <li key={m.memberId} className="text-sm">
                   <code>{m.memberId}</code>{' '}
@@ -114,6 +136,11 @@ export default function SalesNavTeamSeatsPanel({ companyId }: { companyId: strin
                         data-testid={`team-seat-${m.memberId}-ref`} onChange={(e) => setRef((x) => ({ ...x, [m.memberId]: e.target.value }))} />
                       <input aria-label="Days" type="number" min={1} max={data.defaults.maxTermDays} placeholder={String(data.defaults.termDays)}
                         value={days[m.memberId] ?? ''} onChange={(e) => setDays((x) => ({ ...x, [m.memberId]: e.target.value }))} style={{ width: 80 }} />
+                      <label>
+                        Seat paid through{' '}
+                        <input aria-label="Seat paid through" type="date" value={paid[m.memberId] ?? ''} data-testid={`team-seat-${m.memberId}-paid-through`}
+                          onChange={(e) => setPaid((x) => ({ ...x, [m.memberId]: e.target.value }))} />
+                      </label>
                       <label>
                         <input type="checkbox" checked={confirmed[m.memberId] === true} data-testid={`team-seat-${m.memberId}-confirm`}
                           onChange={(e) => setConfirmed((x) => ({ ...x, [m.memberId]: e.target.checked }))} />{' '}

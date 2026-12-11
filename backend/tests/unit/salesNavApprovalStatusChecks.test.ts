@@ -2,14 +2,14 @@
  * SN B1 (owner brief 2026-12-08 §4 "do not accept draft or unapproved agreement text"; gap analysis §2(c)):
  *   (a) recordSalesNavAck refuses while the LinkedIn notice's wording status is not final (today 'placeholder'):
  *       code notice_not_final, nothing written; POST /api/salesnav/ack answers 409 NOTICE_NOT_FINAL.
- *   (b) attestSeat refuses while the seat-attestation wording is not approved (seatAttestationText status, today
- *       'proposed'): ATTESTATION_TEXT_NOT_APPROVED, nothing written; the route answers 409.
+ *   (b) SN §3 (NAMED): the seat-attestation wording IS the approved SN agreement's seat_attestation section; while the
+ *       repository's SN agreement is a draft there is none: ATTESTATION_TEXT_UNAVAILABLE, nothing written; route 409.
+ *       (Was: a separate 'proposed' wording, refused as "text not approved".)
  * This DELIBERATELY blocks Company Admin seat attestation until counsel approves the wording. The Super Admin
  * seat-evidence path (recordSeatEvidence, /api/super-admin/salesnav-seat-evidence) does not use that wording and is
  * unaffected (control below).
  * Each refusal first asserts its scenario exists (the repository status really is non-final) and has an accepted control.
  */
-import { createHash } from 'crypto';
 import {
   noticeIsFinal, recordSalesNavAck, SALESNAV_RESTRICTION_ACK, SalesNavAckRefused,
 } from '../../services/salesNav/restrictionAck';
@@ -18,6 +18,7 @@ import { attestSeat, recordSeatEvidence } from '../../services/salesNav/allowanc
 import { resolveAllowanceActor, type ResolvedAllowanceActor } from '../../services/salesNav/allowanceActor';
 import * as attestationText from '../../services/salesNav/seatAttestationText';
 import { seatAttestationHandler, type SeatAttestationDeps } from '../../apiHandlers/salesNav/seatAttestationRoutes';
+import { snAttestationCatalogue, snAttestationWording } from '../helpers/snAttestationCatalogue';
 import { bindSalesNavMember } from '../../services/salesNav/store';
 import { fakeDb } from '../helpers/salesNavFakeDb';
 
@@ -27,7 +28,9 @@ const SUPER_ID = '00000000-0000-4000-8000-00000000aaaa';
 const ADMIN_ID = '00000000-0000-4000-8000-00000000bbbb';
 const NOW = new Date('2026-12-08T12:00:00Z');
 const CONSENT = '11111111-1111-4111-8111-111111111111';
-const TEXT_HASH = createHash('sha256').update(attestationText.SALESNAV_SEAT_ATTESTATION_TEXT, 'utf8').digest('hex');
+// SN §3: the wording of an APPROVED test agreement (the repository has none - its SN agreement is a draft)
+const WORDING = snAttestationWording();
+const TEXT_HASH = WORDING.sha256;
 const ctx = { organizationId: ORG, initiatedBy: ADMIN_ID };
 const shown = { transport: 'extension' as const, shownVersion: SALESNAV_RESTRICTION_ACK.version, shownTextSha256: SALESNAV_RESTRICTION_ACK.textSha256 };
 
@@ -87,29 +90,28 @@ describe('(b) the seat-attestation wording must be APPROVED to attest', () => {
     await bindSalesNavMember({ organizationId: ORG, initiatedBy: 'u' }, 'extension', M1, store);
     return { db, store };
   }
-  const ATTEST = { organizationId: ORG, memberId: M1, evidenceRef: 'CA-SEAT-1', consentTextVersion: attestationText.SALESNAV_SEAT_ATTESTATION_TEXT_VERSION, consentTextHash: TEXT_HASH };
+  const ATTEST = { organizationId: ORG, memberId: M1, evidenceRef: 'CA-SEAT-1', consentTextVersion: WORDING.version, consentTextHash: TEXT_HASH, paidThrough: '2028-12-31' };
 
-  it('the wording has an exported status, today "proposed" (PROPOSED wording, pending counsel)', () => {
-    expect((attestationText as Record<string, unknown>).SALESNAV_SEAT_ATTESTATION_TEXT_STATUS).toBe('proposed');
-    expect(attestationText.SALESNAV_SEAT_ATTESTATION_TEXT).toMatch(/PROPOSED/);
+  it('the repository has NO attestation wording today (its SN agreement is a draft fixture)', () => {
+    expect(attestationText.seatAttestationText()).toEqual({ status: 'unavailable', reason: 'agreement_not_approved' });
   });
 
-  it('a Company Admin attesting under the proposed wording -> ATTESTATION_TEXT_NOT_APPROVED, NOTHING written', async () => {
+  it('a Company Admin attesting while the repository SN agreement is a draft -> ATTESTATION_TEXT_UNAVAILABLE, NOTHING written', async () => {
     const e = await env();
     const a = await actor('COMPANY_ADMIN');
     // the scenario EXISTS: a real Company Admin actor, an owned account, a current agreement, the server's own text
     expect(a.role).toBe('company_admin');
-    expect(await attestSeat(a, ATTEST, { ...e.store, decideAgreement: decision })).toEqual({ ok: false, error: 'ATTESTATION_TEXT_NOT_APPROVED' });
+    expect(await attestSeat(a, ATTEST, { ...e.store, decideAgreement: decision })).toEqual({ ok: false, error: 'ATTESTATION_TEXT_UNAVAILABLE' });
     expect(e.db.t.salesnav_account_eligibility ?? []).toHaveLength(0);
   });
 
-  it('CONTROL: the same attestation with the wording approved -> recorded', async () => {
+  it('CONTROL: the same attestation under an APPROVED agreement with the section -> recorded', async () => {
     const e = await env();
-    expect(await attestSeat(await actor('COMPANY_ADMIN'), ATTEST, { ...e.store, decideAgreement: decision, attestationTextStatus: 'approved' } as never)).toEqual({ ok: true });
+    expect(await attestSeat(await actor('COMPANY_ADMIN'), ATTEST, { ...e.store, decideAgreement: decision, catalogue: snAttestationCatalogue() } as never)).toMatchObject({ ok: true });
     expect(e.db.t.salesnav_account_eligibility).toHaveLength(1);
   });
 
-  it('the route answers 409 ATTESTATION_TEXT_NOT_APPROVED (default status), nothing written', async () => {
+  it('the route answers 409 ATTESTATION_TEXT_UNAVAILABLE (the repository catalogue), nothing written', async () => {
     const e = await env();
     const deps: SeatAttestationDeps = {
       store: e.store, requireTenant: async () => ({ userId: ADMIN_ID }), decideAgreement: decision, rateLimit: async () => true,
@@ -117,8 +119,8 @@ describe('(b) the seat-attestation wording must be APPROVED to attest', () => {
     };
     const res = resFor();
     await seatAttestationHandler(reqFor({ memberId: M1, action: 'attest', evidenceRef: 'CA-SEAT-1',
-      consentTextVersion: attestationText.SALESNAV_SEAT_ATTESTATION_TEXT_VERSION, consentTextHash: TEXT_HASH }), res, deps);
-    expect([res._status, res._json]).toEqual([409, { error: 'ATTESTATION_TEXT_NOT_APPROVED' }]);
+      consentTextVersion: WORDING.version, consentTextHash: TEXT_HASH, paidThrough: '2028-12-31' }), res, deps);
+    expect([res._status, res._json]).toEqual([409, { error: 'ATTESTATION_TEXT_UNAVAILABLE' }]);
     expect(e.db.t.salesnav_account_eligibility ?? []).toHaveLength(0);
   });
 

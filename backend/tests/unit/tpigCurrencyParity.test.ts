@@ -15,6 +15,7 @@ import fixture from '../fixtures/tpigCurrencyParity.json';
 import { decideFromRows } from '../../services/tpig/governanceService';
 import { type TpigLedgerRow } from '../../services/tpig/integrationAgreementLedger';
 import { seatEvidenceSubscriptionPort } from '../../services/salesNav/seatEvidence';
+import { snAttestationCatalogue, snAttestationWording } from '../helpers/snAttestationCatalogue';
 import { withAccountEligibility } from '../../services/salesNav/accountEligibilityGate';
 import { evaluateExecutionGovernance } from '../../services/automationControlPlane/executionGovernance';
 
@@ -42,10 +43,14 @@ const agreementOf = (c: Case) => ({
 const decideFor = (c: Case) => async () => decideFromRows({ agreement: agreementOf(c), providerKey: 'salesnav:linkedin_sales_navigator', rows: rowsOf(c), now: NOW });
 const readFor = (c: Case) => async () => (c.stamped
   ? { state: 'verified', mechanism: 'company_admin_seat_attestation', verifiedAt: '2027-03-03T00:00:00Z', expiresAt: '2028-03-03T00:00:00Z',
-      evidenceRef: 'ATT-PARITY-1', tpigConsentRecordId: idOf(c.stamped), agreementVersion: versionOfRow(c, c.stamped) }
+      evidenceRef: 'ATT-PARITY-1', tpigConsentRecordId: idOf(c.stamped), agreementVersion: versionOfRow(c, c.stamped),
+      // SN §3: the attestation WORDING it was made under (held constant across the fixture - see wordingCat)
+      consentTextVersion: snAttestationWording(versionOfRow(c, c.stamped)).version }
   : { state: 'unverified', mechanism: null, verifiedAt: null, expiresAt: null, evidenceRef: null }) as never;
+/** SN §3: the CURRENT attestation wording at the case's catalogue version (the wording text never changes in this fixture). */
+const wordingCat = (c: Case) => snAttestationCatalogue((c as { catalogueVersion?: string }).catalogueVersion ?? (fixture as { version: string }).version);
 const nodeCounts = async (c: Case) => {
-  const a = await seatEvidenceSubscriptionPort({}, readFor(c), decideFor(c) as never).readMemberSubscriptionEligibility(fixture.organizationId, fixture.memberId);
+  const a = await seatEvidenceSubscriptionPort({}, readFor(c), decideFor(c) as never, wordingCat(c)).readMemberSubscriptionEligibility(fixture.organizationId, fixture.memberId);
   return a.state === 'verified';
 };
 
@@ -105,7 +110,7 @@ describe.each([
   const ff = CASES.find((c) => c.name === caseName)!;
   const govFor = (c: Case) => withAccountEligibility(async () => ({ allowed: true, reason: 'tpig:current' }), {
     membership: async () => 'active', binding: { memberFor: async () => fixture.memberId } as never,
-    subscription: seatEvidenceSubscriptionPort({}, readFor(c), decideFor(c) as never), now: () => NOW,
+    subscription: seatEvidenceSubscriptionPort({}, readFor(c), decideFor(c) as never, wordingCat(c)), now: () => NOW,
   });
   const ctx = { organizationId: fixture.organizationId, initiatedBy: USER, runMemberId: fixture.memberId } as never;
   it('scenario exists: the stamped acceptance A is live; a newer acceptance B is the current one', () => {

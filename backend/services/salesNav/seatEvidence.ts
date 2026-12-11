@@ -37,6 +37,8 @@ import {
 } from './allowancePolicy';
 import { canonicalMemberId, SALESNAV_COMPANY_ADMIN_ATTESTATION_MECHANISM, SALESNAV_ELIGIBILITY_MECHANISM } from './contract';
 import type { SalesNavStoreDeps } from './store';
+import { seatAttestationText } from './seatAttestationText';
+import type { AgreementCatalogue } from '../tpig/agreementCatalogue';
 
 /** THE mechanism name - C's (contract.SALESNAV_ELIGIBILITY_MECHANISM), never a second spelling. */
 export const SUPER_ADMIN_SEAT_EVIDENCE_MECHANISM = SALESNAV_ELIGIBILITY_MECHANISM;
@@ -70,6 +72,8 @@ export type SeatEvidenceRead = (org: string, memberId: string, deps?: SalesNavSt
 export function seatEvidenceSubscriptionPort(
   deps: SalesNavStoreDeps = {}, read: SeatEvidenceRead = readMemberSubscriptionEligibility,
   decide: DecideAgreement = defaultDecide,
+  /** §3: the agreement catalogue the CURRENT attestation wording comes from (default: the repository's). Tests only. */
+  catalogue?: AgreementCatalogue,
 ): MemberSubscriptionEligibilityPort {
   return {
     async readMemberSubscriptionEligibility(organizationId, memberId) {
@@ -93,7 +97,11 @@ export function seatEvidenceSubscriptionPort(
           let d: Awaited<ReturnType<DecideAgreement>>;
           try { d = await decide({ organizationId, providerKey: SALESNAV_TPIG_PROVIDER }); } catch { return mint(UNREADABLE); }
           if (!d || typeof d !== 'object' || d.state === 'unreadable') return mint(UNREADABLE);
-          if (d.allowed === true && d.consentRecordId === c.tpigConsentRecordId && d.acceptedVersion === c.agreementVersion) {
+          // §3 (G N2): ...and only under the CURRENT attestation wording - a moved / edited seat_attestation section (a new
+          // version by construction) or no approved section at all lapses it, even without an agreement-version bump
+          const wording = seatAttestationText(catalogue);
+          const wordingCurrent = wording.status === 'ok' && typeof c.consentTextVersion === 'string' && c.consentTextVersion === wording.version;
+          if (wordingCurrent && d.allowed === true && d.consentRecordId === c.tpigConsentRecordId && d.acceptedVersion === c.agreementVersion) {
             return mint({ state: 'verified', mechanism: COMPANY_ADMIN_ATTESTATION_MECHANISM, verifiedAt: c.verifiedAt, expiresAt: c.expiresAt, evidenceRef: ref });
           }
           return mint({ state: 'unverified', mechanism: COMPANY_ADMIN_ATTESTATION_MECHANISM, verifiedAt: null, expiresAt: null, evidenceRef: ref, reason: 'attestation_agreement_lapsed' });

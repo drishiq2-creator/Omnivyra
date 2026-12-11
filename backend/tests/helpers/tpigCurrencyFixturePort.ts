@@ -9,6 +9,7 @@ import { decideFromRows } from '../../services/tpig/governanceService';
 import { type TpigLedgerRow } from '../../services/tpig/integrationAgreementLedger';
 import { seatEvidenceSubscriptionPort } from '../../services/salesNav/seatEvidence';
 import type { MemberSubscriptionEligibilityPort } from '../../services/salesNav/accountEligibilityGate';
+import { snAttestationCatalogue, snAttestationWording } from './snAttestationCatalogue';
 
 type Row = { id: string; text: string; grantedAt: string; revoked: boolean; version?: string };
 type Case = { name: string; catalogue: string; catalogueVersion?: string; stamped: string | null; rows: Row[] };
@@ -38,7 +39,11 @@ export function fixturePort(name: string, over: Partial<Case> = {}): MemberSubsc
   const stampedVersion = c.rows.find((r) => r.id === c.stamped)?.version ?? fixture.version;
   return seatEvidenceSubscriptionPort({}, (async () => (c.stamped
     ? { state: 'verified', mechanism: 'company_admin_seat_attestation', verifiedAt: '2027-03-03T00:00:00Z', expiresAt: '2028-03-03T00:00:00Z',
-        evidenceRef: 'ATT-FIXTURE-1', tpigConsentRecordId: ids[c.stamped], agreementVersion: stampedVersion }
+        evidenceRef: 'ATT-FIXTURE-1', tpigConsentRecordId: ids[c.stamped], agreementVersion: stampedVersion,
+        // SN §3: the attestation WORDING it was made under (the stamped agreement version's section)
+        consentTextVersion: snAttestationWording(stampedVersion).version }
     : { state: 'unverified', mechanism: null, verifiedAt: null, expiresAt: null, evidenceRef: null })) as never,
-  (async () => decideFromRows({ agreement, providerKey: 'salesnav:linkedin_sales_navigator', rows, now: NOW })) as never);
+  (async () => decideFromRows({ agreement, providerKey: 'salesnav:linkedin_sales_navigator', rows, now: NOW })) as never,
+  // SN §3: the CURRENT attestation wording comes from the case's catalogue version (the wording itself never changes here)
+  snAttestationCatalogue(c.catalogueVersion ?? fixture.version));
 }

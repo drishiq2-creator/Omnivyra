@@ -29,9 +29,8 @@ import {
   revokeSeatEvidence, SALESNAV_TPIG_PROVIDER, type DecideAgreement,
 } from '../../services/salesNav/allowancePolicy';
 import { canonicalMemberId } from '../../services/salesNav/contract';
-import {
-  SALESNAV_SEAT_ATTESTATION_TEXT, SALESNAV_SEAT_ATTESTATION_TEXT_VERSION, seatAttestationTextSha256,
-} from '../../services/salesNav/seatAttestationText';
+import { seatAttestationText } from '../../services/salesNav/seatAttestationText';
+import type { AgreementCatalogue } from '../../services/tpig/agreementCatalogue';
 import type { SalesNavStoreDeps } from '../../services/salesNav/store';
 
 export interface SeatAttestationDeps extends AllowanceActorDeps {
@@ -40,13 +39,13 @@ export interface SeatAttestationDeps extends AllowanceActorDeps {
   readonly requireTenant?: (req: NextApiRequest, res: NextApiResponse, companyId: string) => Promise<{ userId: string } | null>;
   readonly decideAgreement?: DecideAgreement;
   readonly rateLimit?: (req: NextApiRequest, res: NextApiResponse) => Promise<boolean>;
-  /** SN B1: the attestation wording status (default: seatAttestationText.SALESNAV_SEAT_ATTESTATION_TEXT_STATUS). Tests only. */
-  readonly attestationTextStatus?: string;
+  /** §3: the agreement catalogue the attestation wording comes from (default: the repository's). Tests only. */
+  readonly catalogue?: AgreementCatalogue;
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const STATUS: Record<string, number> = { FORBIDDEN: 403, INVALID: 400, CONSENT_TEXT_MISMATCH: 400, NOT_OWNED: 404, NO_RECORD: 409,
-  AGREEMENT_NOT_ACCEPTED: 409, ATTESTATION_TEXT_NOT_APPROVED: 409, SUPER_ADMIN_REVOKED: 409, EVIDENCE_HISTORY_FULL: 409, NEW_EVIDENCE_REQUIRED: 422,
+  AGREEMENT_NOT_ACCEPTED: 409, ATTESTATION_TEXT_UNAVAILABLE: 409, EVIDENCE_NOT_RECORDED: 503, SUPER_ADMIN_REVOKED: 409, EVIDENCE_HISTORY_FULL: 409, NEW_EVIDENCE_REQUIRED: 422,
   UNREADABLE: 503, WRITE_FAILED: 503 };
 const defaultDecide: DecideAgreement = async (req) => (await import('../../services/tpig/governanceService')).decideIntegrationAgreement(req);
 const defaultTenant = async (req: NextApiRequest, res: NextApiResponse, companyId: string) => {
@@ -77,9 +76,12 @@ export async function seatAttestationHandler(req: NextApiRequest, res: NextApiRe
       const d = await decideAgreement({ organizationId: companyId, providerKey: SALESNAV_TPIG_PROVIDER });
       agreement = { accepted: d.allowed === true && typeof d.consentRecordId === 'string', state: String(d.state), agreementVersion: d.agreementVersion ?? null };
     } catch { agreement = { accepted: false, state: 'unreadable', agreementVersion: null }; }
+    // §3: the wording IS the approved SN agreement's seat_attestation section - or nothing (never a draft / placeholder)
+    const wording = seatAttestationText(deps.catalogue);
     return res.status(200).json({
       members, agreement,
-      attestationText: { version: SALESNAV_SEAT_ATTESTATION_TEXT_VERSION, text: SALESNAV_SEAT_ATTESTATION_TEXT, sha256: seatAttestationTextSha256() },
+      attestationText: wording.status === 'ok' ? { version: wording.version, text: wording.text, sha256: wording.sha256 } : null,
+      ...(wording.status === 'ok' ? {} : { attestationTextUnavailable: wording.reason }),
       defaults: { termDays: DEFAULT_SEAT_ATTESTATION_DAYS, maxTermDays: MAX_SEAT_EVIDENCE_DAYS },
     });
   }
@@ -93,12 +95,16 @@ export async function seatAttestationHandler(req: NextApiRequest, res: NextApiRe
       organizationId: companyId, memberId, evidenceRef: body.evidenceRef as string,
       consentTextVersion: body.consentTextVersion as string, consentTextHash: body.consentTextHash as string,
       termDays: body.termDays === undefined ? undefined : body.termDays as number, mustExist: body.action === 'renew',
-    }, { ...store, decideAgreement, ...(deps.attestationTextStatus !== undefined ? { attestationTextStatus: deps.attestationTextStatus } : {}) });
+      // CT D-B: REQUIRED - the seat's paid-through date (the attestation never outlasts it)
+      paidThrough: body.paidThrough as string,
+    }, { ...store, decideAgreement, ...(deps.catalogue !== undefined ? { catalogue: deps.catalogue } : {}) });
   } else if (body.action === 'revoke') {
     r = await revokeSeatEvidence(actor, { organizationId: companyId, memberId }, store);
   } else {
     return res.status(400).json({ error: 'INVALID_ACTION' });
   }
   if (r.ok !== true) return res.status(STATUS[r.error] ?? 500).json({ error: r.error });
-  return res.status(200).json({ ok: true, eligibility: await readMemberSubscriptionEligibility(companyId, memberId, store) });
+  // CT D-B: report which limit decided the expiry (term or the seat's paid-through date) - an attest / renew only
+  const attestation = 'bindingLimit' in r ? { expiresAt: r.expiresAt, bindingLimit: r.bindingLimit, paidThrough: r.paidThrough } : undefined;
+  return res.status(200).json({ ok: true, ...(attestation ? { attestation } : {}), eligibility: await readMemberSubscriptionEligibility(companyId, memberId, store) });
 }
