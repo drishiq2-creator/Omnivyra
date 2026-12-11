@@ -290,9 +290,16 @@ describe('NP-3: ENG-004 cross-thread conflict (same tenant, same platform messag
   it('merge: merges into the existing row and returns ITS thread; still one row for the tenant', async () => {
     await inRollback(async () => {
       const w = await seed(db, 'x1');
+      // G F4: tenant B already holds a row with the SAME platform message id. The ENG-004 merge must stay inside
+      // tenant A (the `organization_id = v_org` filter): B's row untouched, A's id returned.
+      const other = await merge(db, { ...native(w, 'np3-x1'), thread_id: w.threadB, content: 'tenant B text' });
+      const otherBefore = await row(db, other.id);
+      expect(otherBefore.organization_id).toBe(ORG_B); // scenario exists: the other tenant's row is there first
       const a = await merge(db, scheduled(w, 'np3-x1'));
       const b = await merge(db, { ...native(w, 'np3-x1'), thread_id: w.threadA2 });
       expect(b).toEqual({ id: a.id, thread_id: w.threadA });
+      expect(b.id).not.toBe(other.id);
+      expect(await row(db, other.id)).toEqual(otherBefore);
       const r = await row(db, a.id);
       expect(r.post_comment_id).toBe(w.postComment);
       expect(r.raw_payload).toMatchObject({ scheduled_post_id: 'sp-1', fb_comment_id: 'np3-x1' });

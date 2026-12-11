@@ -742,3 +742,28 @@ describe('round 6 short G item 2: a sender reached BY ID that is not an eligible
     expect(await executeAction(dmAction, 'tok', { socialAccountId: 'sa-a' })).toMatchObject({ success: true });
   });
 });
+
+describe('NP-3 G F1 / PL-242: X mention counts are null when X gave none (was Number(...) || 0)', () => {
+  beforeEach(() => { process.env.X_MENTIONS_INGEST_ENABLED = 'true'; });
+  const body = (metrics: Record<string, unknown> | undefined) => ({
+    data: [{ id: '31', text: 'hello @brand', author_id: '777', conversation_id: 'c31', created_at: '2026-12-08T10:00:00Z', ...(metrics ? { public_metrics: metrics } : {}) }],
+    includes: { users: [{ id: '777', username: 'fan', name: 'Fan' }] },
+  });
+  const run = async (metrics: Record<string, unknown> | undefined) => {
+    const f = xFetch({ '/users/1001/mentions': { body: body(metrics) }, '/users/2002/mentions': { body: { data: [] } } });
+    await ingestXEngagement({ fetchImpl: f as any });
+    const m = mockMessages.find((r) => r.platform_message_id === '31');
+    expect(m).toBeDefined(); // scenario exists: the mention was written
+    return { like_count: m!.like_count, reply_count: m!.reply_count };
+  };
+
+  it('CRITICAL no public_metrics -> null counts (a stored count is kept by the merge)', async () => {
+    expect(await run(undefined)).toEqual({ like_count: null, reply_count: null });
+  });
+  it('a metric X did not return is null; an explicit 0 it returned is kept', async () => {
+    expect(await run({ like_count: 0 })).toEqual({ like_count: 0, reply_count: null });
+  });
+  it('CONTROL: counts X returned pass through unchanged', async () => {
+    expect(await run({ like_count: 5, reply_count: 2 })).toEqual({ like_count: 5, reply_count: 2 });
+  });
+});

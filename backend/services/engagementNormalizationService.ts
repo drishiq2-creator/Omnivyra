@@ -30,7 +30,12 @@ export type NormalizedMessageInput = {
   author_id: string | null;
   platform: string;
   platform_message_id: string;
-  message_type: 'comment' | 'reply' | 'mention' | 'dm';
+  /**
+   * NP-3 G F2: undefined = UNKNOWN and is not sent - the merge keeps a stored type (a re-sync that cannot tell a reply
+   * from a comment must never downgrade a stored 'reply' / 'dm'); a NEW row is a 'comment'. Set it only when the
+   * caller knows it.
+   */
+  message_type?: 'comment' | 'reply' | 'mention' | 'dm';
   parent_message_id?: string | null;
   content: string;
   raw_payload?: Record<string, unknown> | null;
@@ -215,7 +220,10 @@ async function updateExistingThread(
     }
     stored = reread.raw_payload ?? null;
   }
-  console.warn('[engagementNormalization] resolveThread raw_payload not merged: concurrent writers', existing.id);
+  // NP-3 G F5 (the fix is PL-245, a package-4 precondition: a server-side jsonb merge). Every swap matched no row:
+  // concurrent writers, OR the stored jsonb never equals the compared JSON text (number / key drift), in which case
+  // the origin upgrade never lands. A stable tag so it can be counted.
+  console.warn('[engagementNormalization] THREAD_PAYLOAD_CAS_UNMATCHED', existing.id, `attempts=${THREAD_PAYLOAD_CAS_ATTEMPTS}`);
 }
 
 /**
@@ -300,8 +308,9 @@ export type PostCommentRowForSync = {
   author_avatar_url?: string | null;
   content: string;
   platform_created_at?: string | null;
-  like_count?: number;
-  reply_count?: number;
+  /** NP-3 G F1: null / undefined = unknown (not sent). */
+  like_count?: number | null;
+  reply_count?: number | null;
 };
 
 /**
@@ -364,7 +373,7 @@ export async function syncFromPostComments(
       author_id: authorId,
       platform: row.platform,
       platform_message_id: row.platform_comment_id,
-      message_type: 'comment',
+      // NP-3 G F2: no message_type - the scheduled poll cannot tell a reply from a comment (a new row is a comment).
       parent_message_id: null,
       content: row.content,
       raw_payload: { ingest_path: 'scheduled_poll' },
@@ -464,7 +473,7 @@ export async function syncFromCommunityMessages(
       author_id: authorId,
       platform: row.platform,
       platform_message_id: row.message_id,
-      message_type: 'comment',
+      // NP-3 G F2: no message_type - the community feed does not say (a new row is a comment).
       parent_message_id: null,
       content: row.text ?? '',
       platform_created_at: row.created_at ?? null,
@@ -531,7 +540,6 @@ export async function mergeMessage(input: NormalizedMessageInput): Promise<Merge
     thread_id,
     platform: normalizePlatform(platform),
     platform_message_id,
-    message_type: input.message_type || 'comment',
     content: input.content ?? '',
   };
   const known = (key: string, value: unknown) => { if (value !== undefined && value !== null) p[key] = value; };
@@ -547,6 +555,7 @@ export async function mergeMessage(input: NormalizedMessageInput): Promise<Merge
   known('post_comment_id', input.post_comment_id);
   known('direction', input.direction);
   known('actor_type', input.actor_type);
+  known('message_type', input.message_type);
 
   const { data, error } = await ownedDbRpc('merge_engagement_message', { p });
   if (error) {

@@ -24,14 +24,16 @@ const state: {
   insertThreadError: any;
   /** rows another writer creates between resolveThread's select and its insert */
   raceThread: Row | null;
-} = { threads: [], calls: [], rpc: [], rpcAnswer: () => ({ data: null, error: null }), insertThreadError: null, raceThread: null };
+  /** F5: the stored payload never equals the compared string (number / key drift), so a CAS matches no row */
+  casNeverMatches: boolean;
+} = { threads: [], calls: [], rpc: [], rpcAnswer: () => ({ data: null, error: null }), insertThreadError: null, raceThread: null, casNeverMatches: false };
 
 function table(name: string) {
   const call: Call = { table: name, op: 'select', filters: [] };
   const match = (r: Row) => call.filters.every(([kind, k, v]) => {
     if (kind === 'is') return (r[k] ?? null) === v;
     if (kind === 'eq' && k.includes('::')) return true;
-    if (kind === 'eq' && k === 'raw_payload') return JSON.stringify(r.raw_payload ?? null) === v;
+    if (kind === 'eq' && k === 'raw_payload') return !state.casNeverMatches && JSON.stringify(r.raw_payload ?? null) === v;
     return r[k] === v;
   });
   const run = (): { data: any; error: any } => {
@@ -93,7 +95,7 @@ const msg = { thread_id: 't-req', source_id: 's-1', author_id: 'a-1', platform: 
   message_type: 'comment' as const, content: 'hi' };
 
 beforeEach(() => {
-  state.threads = []; state.calls = []; state.rpc = []; state.insertThreadError = null; state.raceThread = null;
+  state.threads = []; state.calls = []; state.rpc = []; state.insertThreadError = null; state.raceThread = null; state.casNeverMatches = false;
   state.rpcAnswer = (args) => ({ data: [{ id: 'm-1', thread_id: args.p.thread_id }], error: null });
   mockLeads.mockClear(); mockSignals.mockClear();
 });
@@ -258,5 +260,75 @@ describe('NP-3: thread origin rule (N8)', () => {
   it('a NULL stored payload is treated as empty; other keys merge (given wins)', () => {
     expect(m(null, { a: 1 })).toEqual({ a: 1 });
     expect(m({ a: 1, b: 1 }, { b: 2 })).toEqual({ a: 1, b: 2 });
+  });
+});
+
+// ---------------------------------------------------------------------------------------------------------------
+// G follow-up on 3b6806dca..a05ace5f1 (CT 2026-12-11)
+// ---------------------------------------------------------------------------------------------------------------
+
+describe('G F2: message_type is sent only when the caller knows it (a default never downgrades a stored reply / dm)', () => {
+  const { message_type: _omit, ...unknownType } = msg;
+
+  it('CRITICAL no message_type from the caller -> none in p (the RPC keeps the stored type; a new row is a comment)', async () => {
+    await writer.mergeMessage(unknownType as any);
+    expect(state.rpc).toHaveLength(1); // scenario exists: the write was made
+    expect('message_type' in state.rpc[0].args.p).toBe(false);
+  });
+
+  it('a type the caller knows is sent as given', async () => {
+    await writer.mergeMessage({ ...msg, message_type: 'reply' });
+    expect(state.rpc[0].args.p.message_type).toBe('reply');
+  });
+
+  it('CRITICAL the scheduled poll and the community sync do not claim a type they cannot see', async () => {
+    await syncFromPostComments([{ platform_comment_id: 'c-1', platform: 'facebook', author_name: 'Ann', content: 'hi' }],
+      { platform_post_id: 'post-1', organization_id: 'org-1', platform: 'facebook', scheduled_post_id: 'sp-1' });
+    await syncFromCommunityMessages(
+      [{ thread_id: 'x', message_id: 'cm-1', author: 'Bo', text: 'yo', created_at: '2026-12-01T00:00:00Z', platform: 'discord' }],
+      { platform: 'discord', organization_id: 'org-1', channel_id: 'ch-1' },
+    );
+    expect(state.rpc).toHaveLength(2);
+    for (const r of state.rpc) expect('message_type' in r.args.p).toBe(false);
+  });
+});
+
+describe('G F1 (writer end): a null count from the scheduled path is not sent', () => {
+  it('CRITICAL like_count / reply_count null -> no key in p; the RPC keeps the stored count', async () => {
+    await syncFromPostComments([{ platform_comment_id: 'c-1', platform: 'facebook', author_name: 'Ann', content: 'hi', like_count: null, reply_count: null }],
+      { platform_post_id: 'post-1', organization_id: 'org-1', platform: 'facebook', scheduled_post_id: 'sp-1' });
+    const p = state.rpc[0].args.p;
+    expect('like_count' in p || 'reply_count' in p).toBe(false);
+  });
+});
+
+describe('G F5 (PL-245 is the real fix): a compare-and-swap that never matches is reported, not mislabelled', () => {
+  const t = { platform: 'facebook', platform_thread_id: 'post-1', source_id: 's-1', organization_id: 'org-1' };
+
+  it('CRITICAL every attempt matches no row -> one THREAD_PAYLOAD_CAS_UNMATCHED warn naming the thread; the thread id stands', async () => {
+    state.casNeverMatches = true;
+    state.threads.push({ id: 't-1', ...t, raw_payload: { origin: 'native', n: 1.0 } });
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      expect(await resolveThread({ ...t, raw_payload: { origin: 'omnivyra', scheduled_post_id: 'sp-1' } })).toBe('t-1');
+      expect(state.calls.filter((c) => c.op === 'update')).toHaveLength(3); // scenario exists: three swaps, none matched
+      const tagged = warn.mock.calls.filter((a) => String(a[0]).includes('THREAD_PAYLOAD_CAS_UNMATCHED'));
+      expect(tagged).toHaveLength(1);
+      expect(tagged[0]).toContain('t-1');
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('CONTROL: a swap that matches does not warn', async () => {
+    state.threads.push({ id: 't-1', ...t, raw_payload: { origin: 'native' } });
+    const warn = jest.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      await resolveThread({ ...t, raw_payload: { origin: 'omnivyra', scheduled_post_id: 'sp-1' } });
+      expect(state.threads[0].raw_payload).toEqual({ origin: 'omnivyra', scheduled_post_id: 'sp-1' });
+      expect(warn.mock.calls.some((a) => String(a[0]).includes('THREAD_PAYLOAD_CAS_UNMATCHED'))).toBe(false);
+    } finally {
+      warn.mockRestore();
+    }
   });
 });

@@ -33,6 +33,7 @@ import { ownedDbTable } from '../../db/writeOwner';
 import { getToken } from '../../auth/tokenStore';
 import { refreshTwitterTokenIfNeeded } from '../../auth/tokenRefreshCore';
 import { resolveSource, resolveAuthor, resolveThread, insertMessage } from '../engagementNormalizationService';
+import { knownCount } from './knownCount';
 import { providerErrorFromResponse, ProviderRequestError } from './providerRequestError';
 import { normaliseStoredScopes } from '../../auth/oauthScopePersistence';
 import { runJob } from '../jobRunner';
@@ -198,8 +199,9 @@ export async function ingestXMentions(account: XAccount, token: string, fetchImp
       message_type: 'mention',
       content: typeof t.text === 'string' ? t.text : '',
       raw_payload: { kind: 'mention', x_account_id: account.platform_user_id, x_org_id: account.company_id, conversation_id: t.conversation_id ?? null },
-      like_count: Number(t.public_metrics?.like_count) || 0,
-      reply_count: Number(t.public_metrics?.reply_count) || 0,
+      // NP-3 G F1 / PL-242: a metric X did not return is unknown (null), never 0.
+      like_count: knownCount(t.public_metrics?.like_count),
+      reply_count: knownCount(t.public_metrics?.reply_count),
       platform_created_at: typeof t.created_at === 'string' ? t.created_at : null,
     });
     if (id) written += 1;

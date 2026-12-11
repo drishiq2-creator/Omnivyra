@@ -19,6 +19,7 @@ import { getToken, isTokenExpiringSoon } from '../auth/tokenStore';
 import { refreshPlatformToken } from '../auth/tokenRefresh';
 import { resolveCampaignCompanyId } from './campaignAccessService';
 import { syncFromPostComments } from './engagementNormalizationService';
+import { knownCount } from './engagement/knownCount';
 import { getPlatformAdapter } from './platformAdapters';
 import { COMMENT_FETCH_TIMEOUT_MS } from './platformAdapters/baseAdapter';
 import { getPlatformCategory } from './platformRegistryService';
@@ -56,8 +57,9 @@ export type IngestCommentRow = {
   author_avatar_url?: string | null;
   content: string;
   platform_created_at?: string | null;
-  like_count?: number;
-  reply_count?: number;
+  /** NP-3 G F1: null = the platform gave no number (unknown); never invented as 0. */
+  like_count?: number | null;
+  reply_count?: number | null;
 };
 
 // ---- Platform fetch (extracted from pages/api/social/comments.ts) ----
@@ -227,8 +229,8 @@ function normalizeLinkedInComments(
       author_avatar_url: null,
       content: typeof message === 'string' ? message : JSON.stringify(message) || '',
       platform_created_at: createdAt ? new Date(createdAt).toISOString() : null,
-      like_count: typeof c.likesSummary?.totalLikes === 'number' ? c.likesSummary.totalLikes : 0,
-      reply_count: typeof c.commentsSummary?.totalFirstLevelComments === 'number' ? c.commentsSummary.totalFirstLevelComments : 0,
+      like_count: knownCount(c.likesSummary?.totalLikes),
+      reply_count: knownCount(c.commentsSummary?.totalFirstLevelComments),
     };
   }).filter((r: IngestCommentRow) => r.platform_comment_id && r.content !== undefined);
 }
@@ -255,8 +257,9 @@ function normalizeTwitterComments(
       author_avatar_url: null,
       content: typeof text === 'string' ? text : JSON.stringify(text) || '',
       platform_created_at: createdAt ? new Date(createdAt).toISOString() : null,
-      like_count: 0,
-      reply_count: 0,
+      // NP-3 G F1: was a hard-coded 0; X returns public_metrics when asked, otherwise the counts are unknown.
+      like_count: knownCount(c.public_metrics?.like_count),
+      reply_count: knownCount(c.public_metrics?.reply_count),
     };
   }).filter((r: IngestCommentRow) => r.platform_comment_id && r.content !== undefined);
 }
@@ -291,8 +294,8 @@ function normalizeFacebookComments(
       author_avatar_url: null,
       content: typeof message === 'string' ? message : JSON.stringify(message) || '',
       platform_created_at: createdAt ? new Date(createdAt).toISOString() : null,
-      like_count: typeof c.like_count === 'number' ? c.like_count : 0,
-      reply_count: typeof c.comment_count === 'number' ? c.comment_count : 0,
+      like_count: knownCount(c.like_count),
+      reply_count: knownCount(c.comment_count),
     };
   }).filter((r: IngestCommentRow) => r.platform_comment_id && r.content !== undefined);
 }
@@ -321,7 +324,7 @@ function normalizeInstagramComments(
     const createdAt = c.timestamp ?? c.created_time ?? null;
     const replyCount = Array.isArray(c?.replies?.data)
       ? c.replies.data.length
-      : typeof c.reply_count === 'number' ? c.reply_count : 0;
+      : knownCount(c.reply_count);
     return {
       scheduled_post_id: scheduledPostId,
       platform_comment_id: String(id),
@@ -332,7 +335,7 @@ function normalizeInstagramComments(
       author_avatar_url: null,
       content: typeof text === 'string' ? text : JSON.stringify(text) || '',
       platform_created_at: createdAt ? new Date(createdAt).toISOString() : null,
-      like_count: typeof c.like_count === 'number' ? c.like_count : 0,
+      like_count: knownCount(c.like_count),
       reply_count: replyCount,
     };
   }).filter((r: IngestCommentRow) => r.platform_comment_id && r.content !== undefined);
@@ -361,8 +364,10 @@ function normalizeYouTubeComments(
       author_avatar_url: snippet?.authorProfileImageUrl ?? null,
       content: typeof text === 'string' ? text : JSON.stringify(text) || '',
       platform_created_at: createdAt ? new Date(createdAt).toISOString() : null,
-      like_count: typeof snippet?.likeCount === 'number' ? snippet.likeCount : 0,
-      reply_count: typeof snippet?.totalReplyCount === 'number' ? snippet.totalReplyCount : 0,
+      like_count: knownCount(snippet?.likeCount),
+      // totalReplyCount lives on the commentThread's own snippet (item.snippet), not on topLevelComment.snippet:
+      // the old read always found nothing there and wrote 0.
+      reply_count: knownCount(item?.snippet?.totalReplyCount ?? snippet?.totalReplyCount),
     };
   }).filter((r: IngestCommentRow) => r.platform_comment_id && r.content !== undefined);
 }
@@ -394,8 +399,9 @@ function normalizeRedditComments(
         author_avatar_url: null,
         content: typeof body === 'string' ? body : JSON.stringify(body) || '',
         platform_created_at: createdAt,
-        like_count: typeof d.ups === 'number' ? d.ups : 0,
-        reply_count: typeof d.replies === 'object' ? (d.replies?.data?.children?.length ?? 0) : 0,
+        like_count: knownCount(d.ups),
+        // Reddit answers "" for a comment with no replies (a real 0); a loaded listing is counted; anything else is unknown.
+        reply_count: d.replies === '' ? 0 : Array.isArray(d.replies?.data?.children) ? d.replies.data.children.length : null,
       };
     })
     .filter((r: IngestCommentRow | null): r is IngestCommentRow => r !== null && r.platform_comment_id && r.content !== undefined);
@@ -666,8 +672,9 @@ async function syncToUnifiedEngagement(
       author_avatar_url: r.author_avatar_url ?? null,
       content: r.content,
       platform_created_at: r.platform_created_at ?? null,
-      like_count: r.like_count ?? 0,
-      reply_count: r.reply_count ?? 0,
+      // NP-3 G F1: unknown stays null (was ?? 0, which erased a stored count on every scheduled poll).
+      like_count: r.like_count ?? null,
+      reply_count: r.reply_count ?? null,
     }));
     const result = await syncFromPostComments(syncRows, context);
     if (result.errors > 0) {
