@@ -73,8 +73,18 @@ describe('activation', () => {
 });
 
 describe('publishToPlatform with the fake active', () => {
-  beforeEach(() => { Object.assign(process.env, CERT); for (const k of ['NODE_ENV']) process.env[k] = 'test'; });
-  afterEach(() => { for (const k of Object.keys(CERT)) if (!(k in SAVED)) delete process.env[k]; else process.env[k] = SAVED[k]; });
+  // PL-253: isolate the block from the RUNNER's env. CI (pi-verification.yml) and jest-ci-env.sh set
+  // NEXT_PUBLIC_SUPABASE_URL to a non-loopback placeholder, so the fake refused (correctly, fail-closed) and every row
+  // below tested the refusal path instead. Clear the WHOLE cert allow-list (not one var), so a var added to it later
+  // cannot silently re-break this. Deployment markers are deliberately NOT cleared: if one is set, refusing is right.
+  const { LOOPBACK_REQUIRED_VARS } = require('../../../scripts/lib/certAwareEnv.cjs') as { LOOPBACK_REQUIRED_VARS: string[] };
+  const ISOLATED = [...new Set([...LOOPBACK_REQUIRED_VARS, 'OMNIVYRA_ALLOW_SHARED_QUEUES', ...Object.keys(CERT)])];
+  beforeEach(() => {
+    for (const k of ISOLATED) delete process.env[k];
+    Object.assign(process.env, CERT);
+    for (const k of ['NODE_ENV']) process.env[k] = 'test';
+  });
+  afterEach(() => { for (const k of ISOLATED) if (!(k in SAVED)) delete process.env[k]; else process.env[k] = SAVED[k]; });
 
   it.each([
     ['synthetic', 'published'],
@@ -83,6 +93,8 @@ describe('publishToPlatform with the fake active', () => {
     ['x [cert-fake:throw]', 'ambiguous'],
     ['x [cert-fake:no-id]', 'ambiguous'],
   ])('content %j → classifier outcome %s; no social account, token, refresh or real adapter touched', async (content, expected) => {
+    // PL-253: the scenario must really have the fake ACTIVE, or every row below tests the refusal path instead.
+    expect(certFakePublisherRefusals(process.env)).toEqual([]);
     mockContent = content;
     const result = await publishToPlatform('post-1', 'acct-1');
     expect(classifyPublishAttempt(result)).toBe(expected);
@@ -91,6 +103,12 @@ describe('publishToPlatform with the fake active', () => {
     expect(mockRefresh).not.toHaveBeenCalled();
     expect(mockLinkedIn).not.toHaveBeenCalled();
     expect(certFakePublisherCalls().map((c) => c.scheduledPostId)).toEqual(['post-1']);
+  });
+
+  it('PL-253: the block is isolated from the runner env - both cert allow-lists pass (fake active, not refused)', () => {
+    const { scanCertEnv } = require('../../../scripts/lib/certAwareEnv.cjs');
+    expect(scanCertEnv(process.env)).toEqual([]);
+    expect(certFakePublisherRefusals(process.env)).toEqual([]);
   });
 
   it('flag set in a non-loopback env → not_sent failure, still no real provider call', async () => {
