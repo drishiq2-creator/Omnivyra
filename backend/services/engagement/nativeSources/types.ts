@@ -171,14 +171,14 @@ export interface NativeEngagementSource {
  *     through unchanged; the orchestrator maps its reason with YOUTUBE_QUOTA_REASON_TO_STOPPED.
  */
 export const NATIVE_SOURCE_ERROR_TABLE: ReadonlyArray<{ when: string; kind: ProviderFailureKind; stopped: NativeRunStopped | 'skip_post' }> = [
-  { when: '401; or a provider AUTH reason, decided by the reason / code and not the status: YouTube 403 insufficientPermissions / authError; Meta OAuthException code 190 / 102 / 10 / 200-299 whatever the HTTP status (400 or 403)', kind: 'auth', stopped: 'auth' },
+  { when: '401; or a provider AUTH reason, decided by the reason / code and not the status: YouTube 403 insufficientPermissions / authError; Meta OAuthException code 190 / 102 / 10 / 200-299 whatever the HTTP status (400 or 403) - isMetaGraphAuthError in backend/services/meta/metaGraphErrorCodes.ts', kind: 'auth', stopped: 'auth' },
   { when: 'a 403 that is neither auth nor rate on ONE post\'s read (YouTube commentsDisabled / forbidden / no reason; the per-video rule live in youTubeFailure, G 12-09): skip that post, the account run continues', kind: 'provider', stopped: 'skip_post' },
   { when: 'a 403 that is neither auth nor rate on the ACCOUNT-level read (posts / channel listing)', kind: 'provider', stopped: 'provider' },
-  { when: 'provider rate-limit codes: Google 403 reason rateLimitExceeded / userRateLimitExceeded / quotaExceeded / dailyLimitExceeded; Meta error code 4, 17, 32, 613 (on 400 or 403)', kind: 'rate_limited', stopped: 'rate_limited' },
+  { when: 'provider rate-limit codes: Google 403 reason rateLimitExceeded / userRateLimitExceeded / quotaExceeded / dailyLimitExceeded; Meta: META_GRAPH_RATE_LIMIT_CODES (backend/services/meta/metaGraphErrorCodes.ts, the documented codes) 4, 17, 32, 341, 613, 80000, 80001, 80002, 80003, 80004, 80005, 80006, 80008, 80009, 80014 on 400 or 403 - use isMetaGraphRateLimit', kind: 'rate_limited', stopped: 'rate_limited' },
   { when: '429', kind: 'rate_limited', stopped: 'rate_limited' },
   { when: '5xx', kind: 'provider', stopped: 'provider' },
-  { when: '404 on ONE post (deleted / hidden): skip that post, the account run continues', kind: 'not_found', stopped: 'skip_post' },
-  { when: '404 on the account-level read (posts / channel): stop the account', kind: 'not_found', stopped: 'provider' },
+  { when: '404, or Meta 400 + code 100 + subcode 33 (object does not exist / not visible; isMetaGraphNotFound), on ONE post (deleted / hidden): skip that post, the account run continues', kind: 'not_found', stopped: 'skip_post' },
+  { when: '404, or Meta 400 + code 100 + subcode 33 (isMetaGraphNotFound), on the account-level read (posts / channel): stop the account. A Meta code 100 WITHOUT subcode 33 is an invalid parameter, not not-found', kind: 'not_found', stopped: 'provider' },
   { when: 'no answer: network error, timeout, abort, lost response -> status 0, providerCode no_response', kind: 'provider', stopped: 'provider' },
 ];
 
