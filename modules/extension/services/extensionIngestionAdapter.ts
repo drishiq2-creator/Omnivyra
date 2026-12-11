@@ -262,7 +262,7 @@ export async function ingestExtensionEvent(
 
   if (message_id) {
     void import('../../../backend/services/engagementConversationIntelligenceService')
-      .then(({ analyzeMessage }) => analyzeMessage(message_id))
+      .then(({ analyzeMessage }) => analyzeMessage(message_id, org_id)) // ENG-004 G-04: the tenant is required (refused without it)
       .catch((err: Error) =>
         console.warn('[extensionIngestionAdapter] analyzeMessage error', err?.message),
       );

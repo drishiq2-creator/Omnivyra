@@ -11,6 +11,7 @@ import { EventType } from '../../../modules/extension/types/extension.types';
 const mockLeads = jest.fn(async (..._a: unknown[]) => undefined);
 const mockMerge = jest.fn();
 const mockInsert = jest.fn();
+const mockAnalyze = jest.fn(async (..._a: unknown[]) => undefined);
 
 jest.mock('../../db/supabaseClient', () => ({
   supabase: {
@@ -28,7 +29,7 @@ jest.mock('../../services/engagementNormalizationService', () => ({
   mergeMessage: (...a: unknown[]) => mockMerge(...a),
 }));
 jest.mock('../../services/leadDetectionService', () => ({ processMessageForLeads: (...a: unknown[]) => mockLeads(...a) }));
-jest.mock('../../services/engagementConversationIntelligenceService', () => ({ analyzeMessage: jest.fn(async () => undefined) }));
+jest.mock('../../services/engagementConversationIntelligenceService', () => ({ analyzeMessage: (...a: unknown[]) => mockAnalyze(...a) }));
 jest.mock('../../../modules/extension/services/extensionEventService', () => ({
   extensionEventService: { markProcessed: jest.fn(async () => undefined) },
 }));
@@ -44,6 +45,7 @@ const event = {
 
 beforeEach(() => {
   mockLeads.mockClear();
+  mockAnalyze.mockClear();
   mockMerge.mockReset().mockResolvedValue({ id: 'm-9', thread_id: 't-existing' });
   mockInsert.mockReset().mockResolvedValue('m-9');
   jest.spyOn(console, 'warn').mockImplementation(() => {});
@@ -73,6 +75,16 @@ describe('F3: the extension adapter uses the thread the writer RETURNED', () => 
     await flush();
     expect(mockMerge).toHaveBeenCalledTimes(1);
     expect(mockLeads).not.toHaveBeenCalled();
+    expect(mockAnalyze).not.toHaveBeenCalled();
     expect((r as any).message_id ?? null).toBeNull();
+  });
+});
+
+describe('F3 gate fix: analyzeMessage gets the tenant (ENG-004 G-04 made it required; without it the call is refused)', () => {
+  it('CRITICAL the returned message is analysed with the event org', async () => {
+    await ingestExtensionEvent(event, 'ev-1');
+    await flush();
+    expect(mockAnalyze).toHaveBeenCalledTimes(1); // scenario exists: the analysis was triggered
+    expect(mockAnalyze.mock.calls[0]).toEqual(['m-9', 'org-1']);
   });
 });

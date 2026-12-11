@@ -8,6 +8,12 @@
  * Expected: 2 refreshes start (100 -> 40 -> -20), the other 3 are DEFERRED - not
  * attempted, nothing recorded or parked - and a deferred proactive refresh still fetches
  * with the existing token; the next cycle (fresh budget) attempts them.
+ *
+ * CLOCK (CT 2026-12-11): the budget subtracts Date.now() elapsed time. This suite used to
+ * sleep a REAL 60 ms per refresh, so on a loaded machine (~0.4 GB free) one refresh took
+ * >100 ms and the cycle stopped after 1 call (SPARE-86 333e4e8c8: expected 2, received 1).
+ * Date.now is now a virtual clock that only the mocked refresh advances: the budget
+ * arithmetic is exact and independent of the machine's speed.
  */
 const mockGetToken = jest.fn();
 const mockRefresh = jest.fn();
@@ -38,14 +44,20 @@ jest.mock('../../db/writeOwner', () => ({
 import { ProviderRequestError } from '../../services/engagement/providerRequestError';
 import { ingestComments, createRefreshBudget, ingestRefreshBudgetMs, DEFAULT_INGEST_REFRESH_BUDGET_MS } from '../../services/engagementIngestionService';
 
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+let clock = 0;
+const REFRESH_MS = 60;
+/** A refresh that takes exactly `ms` of (virtual) time and returns null (timed out). */
+const timedOutRefresh = (ms: number) => async () => { await Promise.resolve(); clock += ms; return null; };
 beforeEach(() => {
   jest.clearAllMocks();
+  clock = 1_800_000_000_000;
+  jest.spyOn(Date, 'now').mockImplementation(() => clock);
   mockGetScheduledPost.mockImplementation(async (id: string) => ({ id, platform: 'linkedin', platform_post_id: `pp-${id}`, social_account_id: `acc-${id}`, campaign_id: null, user_id: null }));
   mockGetToken.mockResolvedValue({ access_token: 'old', refresh_token: 'r', is_active: true, __expiringSoon: true });
-  mockRefresh.mockImplementation(async () => { await sleep(60); return null; }); // a refresh that timed out
+  mockRefresh.mockImplementation(timedOutRefresh(REFRESH_MS)); // a refresh that timed out
   mockAdapterFetch.mockResolvedValue({ elements: [] });
 });
+afterEach(() => jest.restoreAllMocks());
 
 it('the default budget is 120 s and INGEST_REFRESH_BUDGET_MS overrides it', () => {
   expect(ingestRefreshBudgetMs({})).toBe(DEFAULT_INGEST_REFRESH_BUDGET_MS);
@@ -80,6 +92,22 @@ it('N timing-out refreshes cannot push a cycle past its budget: the rest are def
   expect(results.slice(2).every((r) => r.success)).toBe(true);
   expect(mockAdapterFetch.mock.calls.every((c: any[]) => c[0].accessToken === 'old')).toBe(true);
   expect(mockMarkNeedsReauth).not.toHaveBeenCalled();
+});
+
+it('CONTROL: the budget reads the clock - a refresh that takes 120 ms (> the 100 ms budget) leaves room for only 1', async () => {
+  mockRefresh.mockImplementation(timedOutRefresh(120));
+  const budget = createRefreshBudget(100, 50);
+  for (const id of ['1', '2', '3']) await ingestComments(id, { refreshBudget: budget });
+  expect(mockRefresh).toHaveBeenCalledTimes(1);
+  expect(budget.deferred).toBe(2);
+  expect(budget.remainingMs).toBe(100 - 120);
+});
+
+it('the budget is exact on the virtual clock: 100 - 60 - 60 = -20 after the two refreshes', async () => {
+  const budget = createRefreshBudget(100, 50);
+  for (const id of ['1', '2', '3']) await ingestComments(id, { refreshBudget: budget });
+  expect(mockRefresh).toHaveBeenCalledTimes(2);
+  expect(budget.remainingMs).toBe(-20);
 });
 
 it('a deferred AUTH-failure refresh is not attempted and parks nothing: failure refresh_deferred', async () => {
