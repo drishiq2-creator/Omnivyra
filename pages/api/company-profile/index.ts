@@ -180,7 +180,10 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
           .eq('id', user.id)
           .maybeSingle());
         const resolvedUserName =
-          (userRow?.name as string | null | undefined) ||
+          (typeof userRow?.name === 'string' ? userRow.name.trim() : '') ||
+          // The users row's own email first: the resolved identity can carry no
+          // email, which made a nameless invitee show as "User" ("U" avatar).
+          (typeof userRow?.email === 'string' ? userRow.email.split('@')[0] : '') ||
           (typeof user.email === 'string' ? user.email.split('@')[0] : '') ||
           'User';
         // Only companies this user has an active role for — Company Admin never sees other companies

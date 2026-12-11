@@ -23,10 +23,10 @@ import {
   tpigProviderPlatform, TPIG_GENERAL_PLATFORM,
 } from './agreementCatalogue';
 import {
-  LEDGER_UNREADABLE, readTpigRows, type RecordAcceptanceResult, recordTpigAcceptance, TPIG_GENERAL_CAPABILITY,
+  LEDGER_UNREADABLE, readCurrentPairRows, readTpigRows, type RecordAcceptanceResult, recordTpigAcceptance, TPIG_GENERAL_CAPABILITY,
   TPIG_PROVIDER_CAPABILITY, TpigLedgerWriteFailed, withdrawTpigAcceptance,
 } from './integrationAgreementLedger';
-import { decideFromRows } from './governanceService';
+import { findCurrentAcceptance, readRowsForDecision } from './governanceService';
 import { ACK_UNREADABLE, isTenantCompanyAdmin } from '../compliance/tenantDataAck';
 import { ownedDbTable } from '../../db/writeOwner';
 
@@ -89,6 +89,8 @@ export interface AcceptDeps {
   record?: typeof recordTpigAcceptance;
   /** SN B1: the company's acceptance rows for the agreement's ledger platform (default: readTpigRows). Tests only. */
   readRows?: typeof readTpigRows;
+  /** The bounded current-pair read (default readCurrentPairRows), consulted when the window is full. Tests only. */
+  readPair?: typeof readCurrentPairRows;
   now?: () => Date;
   /** Post-commit hooks (documents, notifications, request resolution). Each failure is reported, never thrown. */
   afterCommit?: ReadonlyArray<{ name: string; run: (ctx: PostCommitContext) => Promise<unknown> }>;
@@ -162,18 +164,21 @@ export async function acceptIntegrationAgreement(input: AcceptInput, deps: Accep
   const platform = input.kind === 'general' ? TPIG_GENERAL_PLATFORM : tpigProviderPlatform(providerKey as string);
 
   // SN B1 (once per version): a company that already holds a CURRENT, non-withdrawn acceptance of THIS exact version
-  // is not asked to accept it again - a new key is refused. "Current" is the governance rule itself (decideFromRows:
-  // newest row, not withdrawn, an approved acceptance of this agreement at this version and text). The SAME key is
+  // is not asked to accept it again - a new key is refused. "Current" is THE shared rule (governanceService
+  // findCurrentAcceptance, option (i): ANY live approved acceptance of this agreement at the current version and text,
+  // the same key as the DB index of 20270316000100; a withdrawn row never counts). The SAME key is
   // left to the database, which replays the stored acceptance exactly as before. Unreadable -> refused (fail closed).
-  const rows = await (deps.readRows ?? readTpigRows)(
-    input.organizationId, input.kind === 'general' ? TPIG_GENERAL_CAPABILITY : TPIG_PROVIDER_CAPABILITY, platform,
+  // The window + (when full) the bounded current-pair read, so an acceptance older than the window is still seen.
+  const rows = await readRowsForDecision(
+    input.organizationId, input.kind === 'general' ? TPIG_GENERAL_CAPABILITY : TPIG_PROVIDER_CAPABILITY, platform, a,
+    { read: deps.readRows, readPair: deps.readPair },
   );
   if (rows === LEDGER_UNREADABLE || !Array.isArray(rows)) throw new TpigAcceptRefused('acceptance_state_unreadable');
   const sameKey = rows.some((r) => {
     const m = r?.metadata;
     return !!m && typeof m === 'object' && (m as Record<string, unknown>).idempotency_key === idem;
   });
-  if (!sameKey && decideFromRows({ agreement: a, providerKey, rows, now }).state === 'current') {
+  if (!sameKey && findCurrentAcceptance(a, rows) !== null) {
     throw new TpigAcceptRefused('already_accepted_current_version');
   }
   let result: RecordAcceptanceResult;
@@ -210,6 +215,8 @@ export async function acceptIntegrationAgreement(input: AcceptInput, deps: Accep
   } catch (e) {
     if (e instanceof TpigLedgerWriteFailed && e.reason === 'not_company_admin') throw new TpigAcceptRefused('not_company_admin');
     if (e instanceof TpigLedgerWriteFailed && e.reason === 'idempotency_conflict') throw new TpigAcceptRefused('idempotency_conflict');
+    // 20270316000100: a concurrent request recorded this version and text first (DB TP410) - the same refusal as above.
+    if (e instanceof TpigLedgerWriteFailed && e.reason === 'already_accepted_current_version') throw new TpigAcceptRefused('already_accepted_current_version');
     throw new TpigAcceptRefused('write_failed');
   }
 

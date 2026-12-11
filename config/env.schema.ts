@@ -12,6 +12,7 @@ import { v3Url } from '@/lib/validation/zodV3Compat';
 import { normalizeRedisUrl, maskRedisUrl } from '@/lib/redis/sanitizer';
 import { resolveSupabaseSecretKey } from '@/backend/db/supabaseKeys';
 import { resolveSupabasePublishableKey } from '@/lib/supabase/publishableKey';
+import { parseYoutubeQuotaEnv } from './youtubeQuotaEnv';
 
 /**
  * Parse and validate Redis URL string
@@ -171,6 +172,16 @@ export const envSchema = z.object({
     .describe('Creator-render worker concurrency; missing → 3'),
   CRON_INTERVAL_SECONDS: z.number().int().optional()
     .describe('Cron tick interval in seconds; missing → 900'),
+  // ── YouTube quota ledger (WP-YT-LEDGER). G on 991a56f19 N-e: ONE parser (config/youtubeQuotaEnv.ts) for the schema
+  // and the ledger; an empty / non-numeric / out-of-range value is undefined here and the default (with a warning) there ──
+  YOUTUBE_DAILY_QUOTA_UNITS: z.number().int().optional()
+    .describe('YouTube Data API units per Pacific day, all projects pooled (1..10,000,000); missing → 10000'),
+  YOUTUBE_PUBLISH_RESERVE_FRACTION: z.number().optional()
+    .describe('Share of the day reserved for publishing (0.3..1, floor 0.3); missing → 0.5'),
+  YOUTUBE_INTELLIGENCE_SUBCAP_FRACTION: z.number().optional()
+    .describe('Share of the read pool trend intelligence may use, GLOBAL across tenants (0..1); missing → 0.2'),
+  YOUTUBE_TREND_CACHE_TTL_MS: z.number().int().optional()
+    .describe('Minimum cache time for YouTube trend results in ms (60000..604800000); missing → 6 h'),
 
   // ── Soak-only opt-in flags (default OFF; production behavior unchanged) ──
   WORKER_SOAK_MODE: z.string().optional()
@@ -440,6 +451,10 @@ export function validateEnv(): EnvConfig {
       CREATOR_RENDER_JOB_TIMEOUT_MS: (() => { const v = parseInt(process.env.CREATOR_RENDER_JOB_TIMEOUT_MS ?? '', 10); return Number.isFinite(v) ? v : undefined; })(),
       CREATOR_RENDER_WORKER_CONCURRENCY: (() => { const v = parseInt(process.env.CREATOR_RENDER_WORKER_CONCURRENCY ?? '', 10); return Number.isFinite(v) ? v : undefined; })(),
       CRON_INTERVAL_SECONDS: (() => { const v = parseInt(process.env.CRON_INTERVAL_SECONDS ?? '', 10); return Number.isFinite(v) ? v : undefined; })(),
+      YOUTUBE_DAILY_QUOTA_UNITS: parseYoutubeQuotaEnv('YOUTUBE_DAILY_QUOTA_UNITS', process.env.YOUTUBE_DAILY_QUOTA_UNITS),
+      YOUTUBE_PUBLISH_RESERVE_FRACTION: parseYoutubeQuotaEnv('YOUTUBE_PUBLISH_RESERVE_FRACTION', process.env.YOUTUBE_PUBLISH_RESERVE_FRACTION),
+      YOUTUBE_INTELLIGENCE_SUBCAP_FRACTION: parseYoutubeQuotaEnv('YOUTUBE_INTELLIGENCE_SUBCAP_FRACTION', process.env.YOUTUBE_INTELLIGENCE_SUBCAP_FRACTION),
+      YOUTUBE_TREND_CACHE_TTL_MS: parseYoutubeQuotaEnv('YOUTUBE_TREND_CACHE_TTL_MS', process.env.YOUTUBE_TREND_CACHE_TTL_MS),
 
       // Soak-only opt-in flags (default OFF; production behavior unchanged when unset)
       WORKER_SOAK_MODE: process.env.WORKER_SOAK_MODE,

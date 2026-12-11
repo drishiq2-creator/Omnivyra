@@ -1,0 +1,83 @@
+name: YouTube Quota Ledger
+
+# WP-YT-LEDGER (G on 302ba0790, tests item): the ledger's atomic Lua debit and its concurrency guarantee are only
+# provable against a REAL Redis. Locally they run against a throwaway server when YT_LEDGER_TEST_REDIS_URL is set;
+# here a disposable redis:7-alpine service container provides it, so the Lua / atomicity tests run in CI.
+#
+# HERMETIC apart from that container: the env values below are FAKE placeholders whose only job is to satisfy
+# config/env.schema.ts at module import time (same values as campaign-generation-contracts.yml). No Supabase project
+# and no YouTube / Google endpoint is contacted. YT_LEDGER_TEST_REDIS_URL points at the service container only
+# (database 15, so nothing else on the container is touched).
+#
+# FAIL LOUDLY, NEVER SILENTLY SKIP: the suites must all be found, and the run must report ZERO skipped tests (the
+# Redis-gated block skips itself when the variable is missing; that must fail here, not pass).
+
+on:
+  # No path filter: a path-filtered workflow emits no check on a non-matching PR, which would leave a required
+  # check pending forever.
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: youtube-quota-ledger-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  youtube-quota-ledger:
+    name: YouTube quota ledger (real Redis for the Lua debit)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 127.0.0.1:6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      SUPABASE_URL: https://placeholder.supabase.co
+      SUPABASE_SERVICE_ROLE_KEY: ci-hermetic-placeholder-service-role-key
+      NEXT_PUBLIC_SUPABASE_URL: https://placeholder.supabase.co
+      NEXT_PUBLIC_SUPABASE_ANON_KEY: ci-hermetic-placeholder-anon-key
+      REDIS_URL: 'redis://127.0.0.1:6379'
+      OPENAI_API_KEY: 'sk-ci-hermetic-placeholder'
+      ENCRYPTION_KEY: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'
+      YT_LEDGER_TEST_REDIS_URL: 'redis://127.0.0.1:6379/15'
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run the ledger suites (no skips allowed)
+        run: |
+          set -euo pipefail
+          SUITES="backend/tests/unit/youtubeQuotaLedger.test.ts backend/tests/unit/youtubeQuotaExternalGuard.test.ts backend/tests/unit/youtubeTrendCacheBehaviour.test.ts backend/tests/unit/youtubeLedgerNoBypass.test.ts"
+          for s in $SUITES; do test -f "$s" || { echo "missing gated suite: $s"; exit 1; }; done
+          npx jest --ci --runInBand --json --outputFile=ledger-results.json $SUITES
+          node -e "
+            const r = require('./ledger-results.json');
+            const suites = r.testResults.length;
+            if (suites !== 4) { console.error('expected 4 suites, jest ran ' + suites); process.exit(1); }
+            if (r.numPendingTests !== 0 || r.numTodoTests !== 0) {
+              console.error('skipped tests: ' + r.numPendingTests + ' (the Redis-gated Lua tests must RUN here)');
+              process.exit(1);
+            }
+            if (r.numFailedTests !== 0 || !r.success) process.exit(1);
+            console.log('ledger suites: ' + r.numPassedTests + ' passed, 0 skipped');
+          "

@@ -8,6 +8,8 @@ import http from 'http';
 import { renderPrometheusText, PROMETHEUS_CONTENT_TYPE } from '../observability';
 import { constantTimeEqual } from '../security/constantTimeEqual';
 import { processHealthStatus, readProcessHealth } from '../services/browserRuntime/processHealth';
+import { browserSandboxStatus } from '../services/browserRuntime/browserLauncher';
+import { browserSandboxGaugeSeries } from '../services/browserRuntime/browserSandbox';
 import { getRpaEnvReadiness } from '../services/rpaWorker/rpaEnv';
 
 let _startedAt = Date.now();
@@ -85,7 +87,20 @@ export interface WorkerPostureGauge {
   readonly read: () => ReadonlyArray<{ readonly labels: Readonly<Record<string, string>>; readonly value: number }>;
 }
 
+function safeBrowserSandboxStatus(): ReturnType<typeof browserSandboxStatus> | null {
+  try { return browserSandboxStatus(); } catch { return null; }
+}
+
 export const WORKER_POSTURE_GAUGES: readonly WorkerPostureGauge[] = Object.freeze([
+  {
+    // BROWSER-ROOT-1 (G R2-1): the launcher's live sandbox decision. Exactly one series, value 1; kind and reason
+    // from closed sets (browserSandbox.ts). Reading it never spawns the namespace probe.
+    name: 'omnivyra_browser_sandbox',
+    help: 'Worker Chromium sandbox decision (kind; reason when refused, else none)',
+    // browserSandboxStatus() can throw (it reads the env and the uid): the gauge then reports kind="unknown" instead of
+    // disappearing from the scrape (the renderer would skip a throwing gauge).
+    read: () => browserSandboxGaugeSeries(safeBrowserSandboxStatus()),
+  },
   {
     // G F3: 1 = the rpa-env-probe launched Chromium; 0 = not ready (reason = closed code) or never probed (unknown).
     name: 'omnivyra_rpa_env_ready',

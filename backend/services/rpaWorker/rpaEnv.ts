@@ -49,12 +49,16 @@ let probesFailed = 0;
 export type RpaEnvStatus = 'unknown' | 'ready' | 'not_ready';
 export type RpaEnvReasonCode =
   | 'BROWSER_RUNTIME_NOT_WORKER'
+  // BROWSER-ROOT-1 (G F3, D2): the launcher's sandbox decision refused the launch (BrowserSandboxRefusedError,
+  // "BROWSER_SANDBOX_REFUSED: <reason> ..."). Its own code, so operators never see it as a generic launch failure.
+  | 'BROWSER_SANDBOX_REFUSED'
   | 'PLAYWRIGHT_NOT_INSTALLED'
   | 'PLAYWRIGHT_MODULE_MISSING_CHROMIUM'
   | 'PLAYWRIGHT_BROWSERS_NOT_INSTALLED'
   | 'PLAYWRIGHT_LAUNCH_FAILED';
 const REASON_CODES: readonly RpaEnvReasonCode[] = [
   'BROWSER_RUNTIME_NOT_WORKER',
+  'BROWSER_SANDBOX_REFUSED',
   'PLAYWRIGHT_NOT_INSTALLED',
   'PLAYWRIGHT_MODULE_MISSING_CHROMIUM',
   'PLAYWRIGHT_BROWSERS_NOT_INSTALLED',

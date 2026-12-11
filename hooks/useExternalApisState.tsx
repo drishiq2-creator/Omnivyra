@@ -427,6 +427,17 @@ export function useExternalApisState() {
     setHeaderJson(JSON.stringify(form.headers || {}, null, 2));
   }, [form.query_params, form.headers]);
 
+  /**
+   * G on 13af313b0 NB-1: the text to show for a failed call. Routes answer either { message } (testApiConnection's
+   * result) or { error } (every other route, incl. the YouTube quota refusal "YouTube quota refused for this attempt").
+   */
+  const failureText = (data: unknown, fallback: string): string => {
+    const d = (data ?? {}) as { message?: unknown; error?: unknown };
+    if (typeof d.message === 'string' && d.message.trim() !== '') return d.message;
+    if (typeof d.error === 'string' && d.error.trim() !== '') return d.error;
+    return fallback;
+  };
+
   const resetMessages = () => {
     setErrorMessage(null);
     setSuccessMessage(null);
@@ -963,7 +974,12 @@ export function useExternalApisState() {
         : `/api/external-apis/${id}/validate?scope=platform`;
       console.log('DASHBOARD_API_CALL', url);
       const response = await fetchWithAuth(url);
-      if (!response.ok) throw new Error('Failed to validate API');
+      if (!response.ok) {
+        // NB-1: show the route's own reason (e.g. the YouTube quota refusal), not only a generic failure.
+        const data = await response.json().catch(() => null);
+        setErrorMessage(failureText(data, 'Failed to validate API.'));
+        return;
+      }
       setSuccessMessage('API validation completed.');
       await loadApis();
     } catch (error) {
@@ -989,7 +1005,7 @@ export function useExternalApisState() {
       if (data.success) {
         setSuccessMessage(`Connection successful (${data.latency_ms ?? 0}ms)`);
       } else {
-        setErrorMessage(data.message || 'Connection failed');
+        setErrorMessage(failureText(data, 'Connection failed'));
       }
       await loadApis();
     } catch (error) {

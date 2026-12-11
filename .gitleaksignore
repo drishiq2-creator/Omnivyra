@@ -60,3 +60,9 @@ ef2573c0ddf2cf97d6f023300c2a66bb100a6079:backend/tests/unit/gsB0fbc4daeReleasePr
 fae0498dc41bc5c473331529009d06bf6883e836:backend/tests/unit/remoteLoginEnvScrubSignInPath.test.ts:generic-api-key:31
 fc1e97162bdad97c1d66a0514024f1c79caf74da:backend/tests/unit/browserLauncherEnvAllowList.test.ts:jwt:36
 fc1e97162bdad97c1d66a0514024f1c79caf74da:backend/tests/unit/browserLauncherEnvAllowList.test.ts:supabase-service-role-jwt:36
+# 2026-12-11 (CT-38, release batch PR #525 CI): 991a56f19 .github/workflows/youtube-quota-ledger.yml:52, rule
+#   encryption-key-assignment: the CI job's ENCRYPTION_KEY env value is the SAME shared CI placeholder (66 chars,
+#   sha256 prefix 4f507734601d) already used by 7 existing workflows (campaign-generation-contracts, pi-verification,
+#   report-consistency, snapshot-remediation-contracts, strategic-recommendation-intelligence,
+#   thread-runtime-observability, typecheck-baseline). Not a production key. Exact fingerprint only; no rule widened.
+991a56f193817a7f286fdb464fd16294cbe92da2:.github/workflows/youtube-quota-ledger.yml:encryption-key-assignment:52

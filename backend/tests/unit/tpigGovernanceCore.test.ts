@@ -128,8 +128,13 @@ describe('central decision (pure)', () => {
   });
   it('missing acceptance -> required', () => expect(d([])).toMatchObject({ allowed: false, state: 'required' }));
   it('unreadable ledger -> unreadable', () => expect(d(LEDGER_UNREADABLE)).toMatchObject({ allowed: false, state: 'unreadable' }));
-  it('withdrawn newest row -> withdrawn (an OLDER unrevoked row does not revive it)', () => {
-    expect(d([row({ revoked_at: '2027-03-10T00:00:00Z' }), row({ id: '55555555-5555-4555-8555-555555555555' })])).toMatchObject({ allowed: false, state: 'withdrawn' });
+  it('withdrawn newest row -> withdrawn (an OLDER unrevoked row of ANOTHER version or text does not revive it)', () => {
+    const OLDER = '55555555-5555-4555-8555-555555555555';
+    expect(d([row({ revoked_at: '2027-03-10T00:00:00Z' }), row({ id: OLDER }, { text_sha256: 'f'.repeat(64) })])).toMatchObject({ allowed: false, state: 'withdrawn' });
+    expect(d([row({ revoked_at: '2027-03-10T00:00:00Z' }), row({ id: OLDER, consent_version: 'v0' })])).toMatchObject({ allowed: false, state: 'withdrawn' });
+    // Owner option (i), 2026-12-08 (CHANGED from "an older unrevoked row does not revive it"): an older LIVE row at the
+    // CURRENT version AND text is itself a current acceptance (the DB index key of 20270316000100), so it stays current.
+    expect(d([row({ revoked_at: '2027-03-10T00:00:00Z' }), row({ id: OLDER })])).toMatchObject({ allowed: true, state: 'current', consentRecordId: OLDER });
   });
   it('draft agreement -> draft_agreement, even with a current-looking acceptance', () => {
     expect(decideFromRows({ agreement: parseAgreement(approved({ status: 'draft' }) as never), providerKey: 'social:linkedin', rows: [row()], now: NOW }))

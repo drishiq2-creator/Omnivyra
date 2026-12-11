@@ -123,6 +123,12 @@ export async function executeRecommendationJob(jobId: string): Promise<void> {
     });
 
     for (const result of summary.results) {
+      // G on 991a56f19 N-c-2: a source the YouTube quota ledger refused is NOT a failed source. The raw-signal status
+      // CHECK allows only PENDING / SUCCESS / FAILED, so it is skipped (as before N-c) and logged as a refusal.
+      if (result.quota_refused) {
+        console.warn('RECOMMENDATION_SOURCE_QUOTA_REFUSED', { jobId, regionCode, apiId: result.source.id, reason: result.quota_refused });
+        continue;
+      }
       const normalized = normalizeExternalTrends({
         source: result.source,
         payload: result.payload,
