@@ -297,7 +297,15 @@ jobs:
       - name: Install dependencies (for the suites only)
         run: npm ci
 
+      # 9.8's WebRTC failing control needs a non-loopback interface: on --network none Chromium gathers no ICE network
+      # (r7d 48775803698; diag matrix 48784916942: the network, not the sandbox). A docker --internal network gives
+      # the container eth0 and still NO egress. Only the network differs from the job LIMITS.
+      - name: Hermetic suites network (docker --internal, no egress)
+        run: docker network create --internal omnivyra-suites-internal
+
       - name: Browser security suites inside the image as uid 10001, sandbox ON
+        env:
+          LIMITS: --network omnivyra-suites-internal --memory=3g --memory-swap=3g --pids-limit=1024 --cpus=2
         run: |
           KEY=$(node -e "process.stdout.write(require('crypto').randomBytes(32).toString('hex'))")
           docker run --rm $LIMITS $SANDBOX_OPTS -v "$PWD:/repo:ro" -w /repo \

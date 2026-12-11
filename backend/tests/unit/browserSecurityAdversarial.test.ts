@@ -18,6 +18,7 @@
  */
 import fs from 'fs';
 import net from 'net';
+import os from 'os';
 import dgram from 'dgram';
 import { JSDOM } from 'jsdom';
 import { pageUrlFor } from '../../services/salesNav/contract';
@@ -80,6 +81,47 @@ if (requirement === 'fail') {
     });
   });
 }
+/**
+ * 9.8's WebRTC failing control needs a network Chromium can gather on. r7d CI 48775803698: in the image with
+ * --network none (lo only) the unprotected page gathered 0 ICE networks and sent 0 UDP; the diag matrix
+ * 48784916942 showed it is the network, not the sandbox (none: 0/0 in both modes; docker --internal: controlUdp=4
+ * in both). Where the control cannot run, 9.8 FAILS with this reason instead of a bare 0 - it is never skipped.
+ */
+export function webrtcControlPrecondition(ifaces: NodeJS.Dict<os.NetworkInterfaceInfo[]>): string | null {
+  if (Object.values(ifaces).some((a) => (a ?? []).some((x) => !x.internal))) return null;
+  return `WebRTC control cannot run here: no non-loopback network interface (${Object.keys(ifaces).join(',') || 'none'}); `
+    + 'Chromium gathers no ICE network, so unprotected WebRTC sends no UDP. Run the suite on a docker --internal network, not --network none';
+}
+
+describe('webrtcControlPrecondition (9.8 control environment; runs everywhere)', () => {
+  const v4 = (address: string, internal: boolean) => ({ address, netmask: '255.255.0.0', family: 'IPv4', mac: '00:00:00:00:00:00', internal, cidr: `${address}/16` }) as os.NetworkInterfaceInfo;
+  const REASON = /^WebRTC control cannot run here: no non-loopback network interface/;
+  it('lo only (docker --network none, r7d 48775803698) -> the control cannot run, with the reason', () => {
+    expect(webrtcControlPrecondition({ lo: [v4('127.0.0.1', true)] })).toMatch(REASON);
+  });
+  it('no interfaces at all, or only internal addresses -> cannot run', () => {
+    expect(webrtcControlPrecondition({})).toMatch(REASON);
+    expect(webrtcControlPrecondition({ lo: [v4('127.0.0.1', true)], eth0: [v4('127.0.0.2', true)] })).toMatch(REASON);
+  });
+  it('a docker --internal network (eth0 172.18.x, diag 48784916942 controlUdp=4) -> the control can run', () => {
+    expect(webrtcControlPrecondition({ lo: [v4('127.0.0.1', true)], eth0: [v4('172.18.0.2', false)] })).toBeNull();
+  });
+  it('9.8 checks the precondition BEFORE its controlUdp assertion (a dropped check is caught here)', () => {
+    const src = fs.readFileSync(__filename, 'utf8');
+    // needles built by concatenation so this test's own source never matches them
+    const start = src.indexOf("it('9.8 sub" + '-resources, fetch, WebSocket');
+    const end = src.indexOf("it('9.8b" + ' with a PERMISSIVE');
+    expect(start).toBeGreaterThan(0);
+    expect(end).toBeGreaterThan(start);
+    const body = src.slice(start, end);
+    const pre = body.indexOf('expect(webrtcControlPrecondition(os.networkInterfaces())).toBeNull();');
+    const ctl = body.indexOf('expect(controlUdp).toBeGreaterThan(0);');
+    expect(ctl).toBeGreaterThan(0);
+    expect(pre).toBeGreaterThan(0);
+    expect(pre).toBeLessThan(ctl);
+  });
+});
+
 describe('chromiumRequirement (the CI rule itself; runs everywhere)', () => {
   it('CI without Chromium fails; local without Chromium skips; with Chromium always runs', () => {
     expect(chromiumRequirement(false, { CI: 'true' })).toBe('fail');
@@ -296,6 +338,7 @@ describeChromium('adversarial synthetic pages vs the browser security boundary (
     const controlUdp = udpPackets - udp1;
     console.info(`[browserSecurityAdversarial] 9.8 WebRTC UDP packets: secure=${secureUdp} control=${controlUdp} (switch ${SECURE_BROWSER_ARGS[0]})`);
     expect(SECURE_BROWSER_ARGS).toContain('--force-webrtc-ip-handling-policy=disable_non_proxied_udp');
+    expect(webrtcControlPrecondition(os.networkInterfaces())).toBeNull();   // the control can run here (else: why)
     expect(controlUdp).toBeGreaterThan(0);   // the failing control: unprotected WebRTC DOES send UDP here
     await c.context.close();
   });

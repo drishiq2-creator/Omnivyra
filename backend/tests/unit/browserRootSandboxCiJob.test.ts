@@ -54,6 +54,19 @@ function jobProblems(wf: any): string[] {
     if (!/-e CI=true/.test(r)) p.push('suites not run with CI=true');
     if (/--user /.test(r)) p.push('suites run with a --user override (must be the image user)');
     if (!/"\$IMAGE"/.test(r)) p.push('suites not run inside the image');
+    // r7d CI 48775803698 + diag matrix 48784916942: on --network none (lo only) Chromium gathers no WebRTC network, so
+    // 9.8's unprotected control sends no UDP, sandbox or not. The suites run on a docker --internal network (a real
+    // interface, still no egress) with the job's other limits unchanged.
+    const sl = String(steps[suites].env?.LIMITS ?? '');
+    const net = /--network (\S+)/.exec(sl)?.[1];
+    if (!net || ['none', 'host', 'bridge', 'default'].includes(net)) p.push('suites not on a docker --internal network');
+    else {
+      const create = runOf(job, new RegExp(`docker network create --internal ${net.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}(\\s|$)`));
+      if (create < 0) p.push('suites network not created with --internal');
+      else if (create > suites) p.push('suites network created after the suites');
+    }
+    const rest = (x: string) => x.replace(/--network \S+/, '').trim().split(/\s+/).sort().join(' ');
+    if (net && rest(sl) !== rest(limits)) p.push('suites LIMITS differ from the job LIMITS beyond the network');
   }
   if (build >= 0 && sandboxed >= 0 && build > sandboxed) p.push('image built after the checks');
   return p;
@@ -108,6 +121,31 @@ describe('nonroot-sandbox CI job (BROWSER-ROOT-1)', () => {
     const gone = clone();
     delete gone.jobs['nonroot-sandbox'];
     expect(jobProblems(gone)).toEqual(['job missing']);
+  });
+  it('9.8 network: FAILING CONTROLS - suites back on --network none, no step LIMITS, a non-internal network, created late, other limits changed', () => {
+    const clone = () => JSON.parse(JSON.stringify(wf));
+    const job = (w: any) => w.jobs['nonroot-sandbox'];
+    const suitesStep = (w: any) => job(w).steps.find((s: any) => /jest\.js/.test(String(s.run || '')));
+    const netOf = (w: any) => /--network (\S+)/.exec(String(suitesStep(w).env?.LIMITS ?? ''))![1];
+    const none = clone();
+    suitesStep(none).env.LIMITS = suitesStep(none).env.LIMITS.replace(/--network \S+/, '--network none');
+    expect(jobProblems(none)).toEqual(['suites not on a docker --internal network']);
+    const noEnv = clone();
+    delete suitesStep(noEnv).env;
+    expect(jobProblems(noEnv)).toEqual(['suites not on a docker --internal network']);
+    const notInternal = clone();
+    const n = netOf(notInternal);
+    for (const s of job(notInternal).steps) if (s.run) s.run = String(s.run).replace(`docker network create --internal ${n}`, `docker network create ${n}`);
+    expect(jobProblems(notInternal)).toEqual(['suites network not created with --internal']);
+    const late = clone();
+    const steps = job(late).steps as any[];
+    const ci = steps.findIndex((s) => String(s.run || '').includes(`docker network create --internal ${netOf(late)}`));
+    const [createStep] = steps.splice(ci, 1);
+    steps.push(createStep);
+    expect(jobProblems(late)).toEqual(['suites network created after the suites']);
+    const looser = clone();
+    suitesStep(looser).env.LIMITS = suitesStep(looser).env.LIMITS.replace('--memory=3g', '--memory=8g');
+    expect(jobProblems(looser)).toEqual(['suites LIMITS differ from the job LIMITS beyond the network']);
   });
 });
 
