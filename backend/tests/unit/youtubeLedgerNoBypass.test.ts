@@ -87,6 +87,10 @@ export const CALL_SITE_PINS: Array<{ file: string; contains: string; owner: Owne
   // N-b: pinned on the YOUTUBE_API use itself (a generic fetch line could stay while the call moved).
   // The commentThreads read goes through youTubeGet, which builds `${YOUTUBE_API}/${path}` (its fetch is pinned below).
   { file: 'backend/services/platformAdapters/youtubeAdapter.ts', contains: "await youTubeGet('commentThreads',", owner: 'YT-01' },
+  // 5b native-post read seam (G F2 on 885616f17): defaultYouTubeRead reaches youTubeGet unmetered for channels /
+  // playlistItems / commentThreads / comments. Moves in 5b-pre (the seam default becomes meteredYouTubeRead); no native
+  // YouTube run before then (CT condition).
+  { file: 'backend/services/platformAdapters/youtubeAdapter.ts', contains: 'youTubeGet(resource, params, token, signal,', owner: 'YT-01' },
   { file: 'backend/services/platformAdapters/youtubeAdapter.ts', contains: '`${YOUTUBE_API}/comments?part=snippet`', owner: 'YT-01' },
   { file: 'backend/services/platformAdapters/youtubeAdapter.ts', contains: 'const response = await fetch(u.toString(), {', owner: 'YT-01' },
   { file: 'backend/services/platformAdapters/youtubeAdapter.ts', contains: '`${YOUTUBE_API}/channels`', owner: 'YT-01' },
@@ -205,7 +209,8 @@ describe('WP-YT-LEDGER S1: no YouTube Data API call outside the ledger (static)'
     expect(stale).toEqual([]);
     // 17 at c49a8bc16 (G's 15 call sites; :13-14 and :86-87 are one call each, the upload was initiate + PUT).
     // YT-01 on main: -2 videos.update PUTs (YT-3), +1 because the upload PUT became status-query + chunk PUTs: 16.
-    expect(CALL_SITE_PINS).toHaveLength(16);
+    // 5b: +1 the native read seam's youTubeGet call (G F2): 17.
+    expect(CALL_SITE_PINS).toHaveLength(17);
   });
 
   it('every pending entry names an owner and the package it moves in', () => {
