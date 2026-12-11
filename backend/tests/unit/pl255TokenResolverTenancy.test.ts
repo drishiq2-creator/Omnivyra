@@ -135,10 +135,13 @@ describe('PL-255 (3) organizationId is never interpolated into a PostgREST filte
     mockDb.social_accounts = [account('sa-null', null, '2026-12-05T00:00:00Z'), account('sa-a', ORG_A, '2026-12-01T00:00:00Z')];
     expect(await tokenFor(hostile)).toBeNull();
   });
-  it('SOURCE PIN: no template-literal .or( in platformTokenService', () => {
+  it('SOURCE PIN: the resolver\'s CODE (comments stripped) builds no .or( and has no company_id.is.null', () => {
     const fs = require('fs'); const path = require('path');
     const s: string = fs.readFileSync(path.join(__dirname, '../../services/platformTokenService.ts'), 'utf8');
-    expect(s).toContain('async function resolveSocialAccountIdForOrg('); // scenario exists
-    expect(s).not.toMatch(/\.or\(\s*`/);
+    const at = s.indexOf('async function resolveSocialAccountIdForOrg(');
+    expect(at).toBeGreaterThan(-1); // scenario exists
+    const body = s.slice(at, s.indexOf('\n}\n', at)).replace(/\/\/.*$/gm, '');
+    expect(body).toContain(".eq('company_id', organizationId)");
+    expect(body).not.toMatch(/\.or\(|company_id\.is\.null/);
   });
 });
