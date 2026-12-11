@@ -52,6 +52,8 @@ export interface AnalyticsSummary {
   total_reach: number;
   avg_engagement_rate: number;
   platforms: PlatformAnalyticsRow[];
+  /** PL-241: content_analytics rows with no scheduled_post_id (not posts; not counted in total_posts). */
+  rows_without_post?: number;
 }
 
 export interface GoogleAnalyticsStatusSummary {

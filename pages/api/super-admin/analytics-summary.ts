@@ -47,6 +47,41 @@ const requireSuperAdminAccess = async (
   return false;
 };
 
+/**
+ * PL-241: the WHOLE of content_analytics, in keyset pages by id. Paging ends only on an EMPTY page, so a PostgREST
+ * max-rows cap of any size cannot cut the read short (a short page is not taken as the end). Any page that errors or
+ * comes back blank (data not an array: postgrest's 204 { data: null, error: null }) makes the whole read unreadable -
+ * never a partial result. The id cursor is compared by the database (uuid order), never in JS.
+ */
+const ANALYTICS_PAGE = 1000;
+const ANALYTICS_MAX_PAGES = 5000; // 5M rows: beyond that the summary is unreadable rather than partial
+const ANALYTICS_COLUMNS =
+  'id, scheduled_post_id, platform, likes, comments, shares, saves, retweets, quotes, reactions, reach, impressions, engagement_rate';
+
+type AnalyticsRead = { readonly ok: true; readonly rows: any[] } | { readonly ok: false; readonly why: string };
+
+async function readAllAnalyticsRows(): Promise<AnalyticsRead> {
+  const rows: any[] = [];
+  const seen = new Set<string>();
+  let cursor: string | null = null;
+  for (let page = 0; page < ANALYTICS_MAX_PAGES; page++) {
+    let q = supabase.from('content_analytics').select(ANALYTICS_COLUMNS).order('id', { ascending: true }).limit(ANALYTICS_PAGE);
+    if (cursor !== null) q = q.gt('id', cursor);
+    const { data, error } = await q;
+    if (error) return { ok: false, why: 'read_error' };
+    if (!Array.isArray(data)) return { ok: false, why: 'blank_read' };
+    if (data.length === 0) return { ok: true, rows };
+    for (const r of data as any[]) {
+      if (!r || typeof r.id !== 'string') return { ok: false, why: 'row_without_id' };
+      if (seen.has(r.id)) continue;
+      seen.add(r.id);
+      rows.push(r);
+    }
+    cursor = (data[data.length - 1] as any).id;
+  }
+  return { ok: false, why: 'too_many_pages' };
+}
+
 async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (req.method !== 'GET') {
     return res.status(405).json({ error: 'Method not allowed' });
@@ -55,17 +90,15 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   if (!(await requireSuperAdminAccess(req, res))) return;
 
   try {
-    const { data, error } = await supabase
-      .from('content_analytics')
-      .select(
-        'scheduled_post_id, platform, likes, comments, shares, saves, retweets, quotes, reactions, reach, impressions, engagement_rate'
-      );
-
-    if (error) {
-      return res.status(500).json({ error: 'FAILED_TO_LOAD_ANALYTICS' });
+    const read = await readAllAnalyticsRows();
+    if (read.ok === false) {
+      // PL-241: unreadable is never 0 and never a partial count (the tab renders it as unknown).
+      console.warn('[super-admin] analytics-summary unreadable:', read.why);
+      return res.status(503).json({ error: 'ANALYTICS_UNREADABLE' });
     }
 
-    const rows = data || [];
+    const rows = read.rows;
+    let rowsWithoutPost = 0;
     const perPost = new Map<
       string,
       {
@@ -77,8 +110,13 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       }
     >();
 
-    rows.forEach((row: any, index: number) => {
-      const postKey = row.scheduled_post_id ? String(row.scheduled_post_id) : `row-${index}`;
+    rows.forEach((row: any) => {
+      // PL-241: a measured post is a DISTINCT scheduled_post_id; a row without one is not a post (counted apart).
+      if (row.scheduled_post_id === null || row.scheduled_post_id === undefined || String(row.scheduled_post_id) === '') {
+        rowsWithoutPost += 1;
+        return;
+      }
+      const postKey = String(row.scheduled_post_id);
       const existing = perPost.get(postKey) || {
         platform: row.platform || 'unknown',
         engagement: 0,
@@ -156,9 +194,10 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       total_reach: totalReach,
       avg_engagement_rate: totalRateCount ? totalRateSum / totalRateCount : 0,
       platforms,
+      rows_without_post: rowsWithoutPost,
     });
   } catch (error) {
-    return res.status(500).json({ error: 'FAILED_TO_LOAD_ANALYTICS' });
+    return res.status(503).json({ error: 'ANALYTICS_UNREADABLE' });
   }
 }
 
