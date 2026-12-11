@@ -152,6 +152,31 @@ describe('persistThreadsConnection: the central gate runs before any social_acco
     expect(gateCalls()[0]).toMatchObject({ organizationId: null, providerKey: 'social:threads' });
     expect(supabase.from).not.toHaveBeenCalled();
   });
+
+  // G N2: an empty requestedScopes makes the central decision skip its scope check, so persist must never reach the gate
+  // (or any read/write) without the required Threads scopes. Enforce + a social:threads acceptance WITHOUT threads_*
+  // scopes is the case the gate alone would let through with grantedScopes [].
+  describe.each([
+    ['grantedScopes []', [] as string[]],
+    ['grantedScopes missing threads_basic', ['threads_manage_replies']],
+  ])('G N2: %s', (_label, grantedScopes) => {
+    it('throws THREADS_SCOPE_MISSING before the gate; ledger never read; nothing read, written or saved', async () => {
+      setTpigMode('enforce');
+      ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, ['social:threads'])); // no threads_* scopes accepted
+      await expect(persistThreadsConnection({ userId: USER, companyId: ORG, connection: { ...connection, grantedScopes } }))
+        .rejects.toMatchObject({ name: 'ThreadsOAuthError', code: 'THREADS_SCOPE_MISSING' });
+      expect(gateCalls()).toEqual([]);
+      expect(ledger.readTpigRows).not.toHaveBeenCalled();
+      expect(supabase.from).not.toHaveBeenCalled();
+      expect(setToken).not.toHaveBeenCalled();
+    });
+  });
+
+  it('G N2 control: the required scope present (with extras) passes the guard and reaches the gate', async () => {
+    await expect(persistThreadsConnection({ userId: USER, companyId: ORG,
+      connection: { ...connection, grantedScopes: ['threads_basic', 'threads_manage_replies'] } })).rejects.toThrow('database touched');
+    expect(gateCalls()).toEqual([{ ...THREADS_GATE, requestedScopes: ['threads_basic', 'threads_manage_replies'] }]);
+  });
 });
 
 // ── start route ──────────────────────────────────────────────────────────────────────────────────────────────────

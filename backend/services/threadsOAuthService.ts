@@ -241,6 +241,12 @@ export async function persistThreadsConnection(input: {
   const { setToken } = await import('../auth/tokenStore');
   const { persistGrantedScopes } = await import('../auth/oauthScopePersistence');
   const c = input.connection;
+  // G N2: never reach the gate (or any read/write) without the required Threads scopes - an empty requestedScopes
+  // makes the central decision skip its scope check. Before the gate and before any read.
+  const missingRequired = THREADS_REQUIRED_SCOPES.filter((s) => !(c.grantedScopes ?? []).includes(s));
+  if (missingRequired.length) {
+    throw new ThreadsOAuthError('THREADS_SCOPE_MISSING', `Threads permission not granted: ${missingRequired.join(', ')}`);
+  }
   // CT G NB-5: a company id that is not a UUID is refused, never silently saved as "no company".
   if (input.companyId !== null && !isUuid(input.companyId)) {
     throw new ThreadsOAuthError('THREADS_INVALID_COMPANY', 'The company for this connection is not valid');
