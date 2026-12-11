@@ -6,6 +6,12 @@
  *   ELSE → RETAIN the Brand-engine Trust baseline (dimTrustCoherence) — do NOT overwrite a measured
  *          Brand-Trust result with an unavailable provider output.
  *
+ * SUPERSEDED IN PART (PL-253, owner decision 2026-12-11 via CT): REMEDIATION-002 (bf0dae45f) stamps the
+ * Brand-Trust observation with its ORIGIN (platform_activity / company_declared), which Report 1's provenance
+ * boundary excludes, and the shared choke point (scoreFromAxis) then renders the dimension 'unavailable'. So on
+ * this (Report 1 / snapshot) path the retained Brand baseline is an HONEST GAP, never a measured public value;
+ * the first case below pins that boundary. The honest gap and the provider precedence are unchanged.
+ *
  * Before EXEC-012 the merge overwrote the Brand baseline UNCONDITIONALLY, so a measured Brand-Trust
  * signal was silently discarded whenever the reviews provider was inactive (the default). These three
  * scenarios pin the restored fallback, the preserved honest gap, and the preserved provider precedence.
@@ -87,7 +93,12 @@ async function trustDimension() {
   } as never);
   const trustPillar = r.canonical.pillars.find((p: any) => p.pillar === 'trust');
   const dim = trustPillar.dimensions.find((x: any) => x.key === 'trust_coherence');
-  return { value: dim.score.value, state: dim.score.state, pillar_state: trustPillar.score.state };
+  return {
+    value: dim.score.value, state: dim.score.state, pillar_state: trustPillar.score.state,
+    excluded: (dim.score.evidence?.provenance?.excluded ?? []) as Array<{ signal: string; source: string }>,
+    excludedSources: (dim.score.evidence?.provenance?.excludedSources ?? []) as string[],
+    serialized: JSON.stringify({ dim, pillarScore: trustPillar.score }),
+  };
 }
 
 describe('BETA-ROADMAP-EXEC-012 — Trust merge graceful degradation', () => {
@@ -99,12 +110,22 @@ describe('BETA-ROADMAP-EXEC-012 — Trust merge graceful degradation', () => {
     registerTrustCoherenceProvider(defaultTrustProvider);
   });
 
-  it('FALLBACK RESTORED — provider unavailable + measured Brand-Trust → Trust uses Brand-Trust', async () => {
+  // PL-253 / owner decision 2026-12-11 (CT): REMEDIATION-002 (bf0dae45f) wins over the EXEC-012 fallback for
+  // Report 1. Brand-Trust is Omnivyra platform activity (community_ai_actions), not a public observation, so with no
+  // public review/reputation source Trust is an HONEST GAP - the internal score is never shown as a measured value.
+  it('PROVENANCE BOUNDARY — provider unavailable + Brand-Trust present → Trust is an honest gap, never a public measurement', async () => {
     mockBrandIntelligence = { brandScore: 60, brandTrust: 72, confidence: 0.8, freshness: { lastEvaluatedAt: now } };
     const t = await trustDimension();
-    expect(t.state).toBe('measured');
-    expect(t.value).toBe(72); // brand-engine Trust value survives instead of being overwritten to null
-    expect(t.pillar_state).toBe('measured');
+    // (a) the scenario is real: the Brand-Trust value reached the dimension and was EXCLUDED as platform activity
+    expect(t.excluded.length).toBeGreaterThan(0);
+    expect(t.excluded).toEqual(expect.arrayContaining([expect.objectContaining({ signal: 'brand_trust', source: 'platform_activity' })]));
+    expect(t.excludedSources).toContain('platform_activity');
+    // (b) an honest gap: unavailable, no value, and the internal 72 appears nowhere on the dimension or pillar score
+    expect(t.state).toBe('unavailable');
+    expect(t.value).toBeNull();
+    expect(t.serialized).not.toMatch(/(^|[^0-9.])72([^0-9]|$)/);
+    // (c) the pillar is not presented as measured on the strength of internal data
+    expect(t.pillar_state).not.toBe('measured');
   }, 120000);
 
   it('HONEST GAP PRESERVED — provider unavailable + no Brand data → Trust unavailable (no fabrication)', async () => {
