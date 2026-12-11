@@ -341,7 +341,10 @@ export function tpigRequestCategory(req: Pick<DecideRequest, 'providerKey' | 'en
     const p = resolveRequestProvider(cat, req as DecideRequest);
     if (p) return (PROVIDER_CATEGORIES as readonly string[]).includes(p.category) ? p.category as ProviderCategory : null;
     if (typeof req.providerKey !== 'string' || !req.providerKey.includes(':')) return null;
-    const prefix = req.providerKey.split(':')[0].trim();
+    const raw = req.providerKey.split(':')[0].trim();
+    // P1b C2b (TH-01, agreed with SN-82): the prefix goes through the catalogue's declared alias (community -> social),
+    // so an UNKNOWN community:foo is decided under 'social' (provider_unresolved, closed) when social is listed.
+    const prefix = cat.categoryAliases?.[raw] ?? raw;
     return (PROVIDER_CATEGORIES as readonly string[]).includes(prefix) ? prefix as ProviderCategory : null;
   } catch {
     return null;

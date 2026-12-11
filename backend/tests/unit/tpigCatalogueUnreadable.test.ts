@@ -121,3 +121,38 @@ describe('no consumer turns a catalogue-unreadable refusal into an acceptance pr
     expect(out).toBe('unreadable');
   });
 });
+
+// ── C2b (rebased onto SN-82's P1a F1 e165b6f76): the alias on the prefix path + the mode-layer fail-closed rule ──────
+describe('C2b: an unknown community key is decided under its aliased category (social)', () => {
+  it('tpigRequestCategory: community:foo -> social (alias); social:foo -> social; crm:foo -> crm; nonsense:foo -> null (F1)', () => {
+    expect(gov.tpigRequestCategory({ providerKey: 'community:foo' })).toBe('social');
+    expect(gov.tpigRequestCategory({ providerKey: 'social:foo' })).toBe('social');
+    expect(gov.tpigRequestCategory({ providerKey: 'crm:foo' })).toBe('crm');
+    expect(gov.tpigRequestCategory({ providerKey: 'nonsense:foo' })).toBeNull();
+  });
+  it('social enforced: unknown community:foo is EVALUATED and closed (provider_unresolved), the ledger is never read', async () => {
+    const read = jest.fn(async () => []);
+    const e = await gov.assertIntegrationAgreement({ organizationId: ORG, providerKey: 'community:foo' }, { read, env: enforce('social') }).catch((x: unknown) => x);
+    expect(e).toBeInstanceOf(gov.TpigAgreementRequired);
+    expect(e.decision.state).toBe('provider_unresolved');
+    expect(read).not.toHaveBeenCalled();
+  });
+  it('CONTROL: only salesnav listed -> community:foo is off (social is not listed): no decision, nothing read', async () => {
+    const read = jest.fn(async () => []);
+    expect(await gov.assertIntegrationAgreement({ organizationId: ORG, providerKey: 'community:foo' }, { read, env: enforce('salesnav') })).toEqual({ mode: 'off', decision: null });
+    expect(read).not.toHaveBeenCalled();
+  });
+});
+
+describe('C2b: a catalogue outage under ANY listed category closes every request (F1: null -> global mode), source catalogue', () => {
+  it.each(['community:foo', 'cms:foo', 'crm:hubspot', 'social:threads'])('social enforced + catalogue throws: %s -> TpigAgreementUnreadable, source catalogue, 503, ERROR log', async (providerKey) => {
+    catalogueThrows();
+    const read = jest.fn(async () => []);
+    const e = await gov.assertIntegrationAgreement({ organizationId: ORG, providerKey }, { read, env: enforce('social') }).catch((x: unknown) => x);
+    expect(e).toBeInstanceOf(gov.TpigAgreementUnreadable);
+    expect([e.decision.state, e.decision.unreadableSource]).toEqual(['unreadable', 'catalogue']);
+    expect(gov.tpigErrorResponse(e)).toEqual({ status: 503, body: { error: 'INTEGRATION_AGREEMENT_UNREADABLE', provider: providerKey } });
+    expect(read).not.toHaveBeenCalled();
+    expect(errorLog).toHaveBeenCalledWith('[tpig] catalogue unreadable', expect.stringContaining('"unreadableSource":"catalogue"'));
+  });
+});
