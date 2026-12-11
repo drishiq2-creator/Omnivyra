@@ -28,6 +28,7 @@ export class FakeTpigDb {
     let payload: Row | null = null;
     let order: { col: string; asc: boolean } | null = null;
     let limit = Infinity;
+    let offset = 0;   // .range(from, to) (PostgREST offset paging): rows from..to inclusive, after the order
     const match = (r: Row) => filters.every(([kind, col, v]) =>
       kind === 'eq' ? r[col] === v : kind === 'in' ? (v as unknown[]).includes(r[col]) : kind === 'is' ? (r[col] ?? null) === v : true);
     const run = () => {
@@ -68,7 +69,7 @@ export class FakeTpigDb {
         const { col, asc } = order;
         rows.sort((a, b) => (String(a[col]) < String(b[col]) ? (asc ? -1 : 1) : String(a[col]) > String(b[col]) ? (asc ? 1 : -1) : 0));
       }
-      rows = rows.slice(0, limit === Infinity ? undefined : limit);
+      rows = rows.slice(offset, limit === Infinity ? undefined : offset + limit);
       return { data: rows, error: null, status: 200 };
     };
     const b: Record<string, unknown> = {
@@ -78,6 +79,7 @@ export class FakeTpigDb {
       is: (c: string, v: unknown) => { filters.push(['is', c, v]); return b; },
       order: (c: string, o?: { ascending?: boolean }) => { order = { col: c, asc: o?.ascending !== false }; return b; },
       limit: (n: number) => { limit = n; return b; },
+      range: (from: number, to: number) => { offset = from; limit = to - from + 1; return b; },
       insert: (p: Row) => { op = 'insert'; payload = p; return b; },
       update: (p: Row) => { op = 'update'; payload = p; return b; },
       delete: () => { op = 'delete'; return b; },
