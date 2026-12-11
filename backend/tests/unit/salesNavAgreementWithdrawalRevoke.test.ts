@@ -16,8 +16,11 @@ import { nextHandler, pagesHandler, leaseHandler, type SalesNavExtensionDeps } f
 import { bindSalesNavMember, startSalesNavRun } from '../../services/salesNav/store';
 import {
   runSalesNavWithdrawalRevoke, salesNavWithdrawalRevokeHook, SalesNavWithdrawalRevokeIncomplete,
-  SALESNAV_WITHDRAWAL_AUDIT_ACTION, type WithdrawalRevokeDeps,
+  SALESNAV_WITHDRAWAL_AUDIT_ACTION, type WithdrawalRevokeDeps, type WithdrawalRevokeOutcome,
 } from '../../services/salesNav/agreementWithdrawalRevoke';
+
+/** The incomplete list of a revoke run; a no-op outcome has none (narrowed, never cast). */
+const incompleteOf = (o: WithdrawalRevokeOutcome): readonly string[] => (o.kind === 'revoked_and_closed' ? o.incomplete : []);
 import { withdrawIntegrationAgreement } from '../../services/tpig/acceptanceService';
 import { fakeDb } from '../helpers/salesNavFakeDb';
 import { leaseRpc } from '../helpers/salesNavLeaseFake';
@@ -199,7 +202,7 @@ describe('decision F: incomplete is recorded (critical, re-runnable) and thrown 
       : { credentials_deleted: true, session_state: 'revoked' }) as never);
     const out = await runSalesNavWithdrawalRevoke(ORG, CONSENT, w.deps);
     expect(out).toMatchObject({ complete: false, sessions: { revoked: 1, unconfirmed: [{ member: M3, reason: 'stale_observation' }] } });
-    expect((out as { incomplete: string[] }).incomplete).toContain('revoke_unconfirmed');
+    expect(incompleteOf(out)).toContain('revoke_unconfirmed');
     expect(w.audit()[0]).toMatchObject({ severity: 'critical', metadata: {
       organization_id: ORG, consent_record_id: CONSENT, complete: false, sessions_revoked: 1,
       rerun: 'runSalesNavWithdrawalRevoke(organization_id, consent_record_id)' } });
@@ -230,7 +233,7 @@ describe('decision F: incomplete is recorded (critical, re-runnable) and thrown 
     const out = await runSalesNavWithdrawalRevoke(ORG, CONSENT, { ...w.deps, table: failing as never });
     expect(out.kind).toBe('revoked_and_closed');
     expect(out).toMatchObject({ complete: false });
-    expect((out as { incomplete: string[] }).incomplete).toContain(code);
+    expect(incompleteOf(out)).toContain(code);
     expect(w.audit().at(-1)).toMatchObject({ severity: 'critical', metadata: { consent_record_id: CONSENT, complete: false } });
   });
 
