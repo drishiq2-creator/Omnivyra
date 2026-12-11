@@ -35,7 +35,18 @@ export interface ProviderEntry {
   entryPoints: readonly string[];
 }
 
-export interface AgreementSection { heading: string; body: string }
+/**
+ * P1b (CT D2=(a), for SN-82's P2): a section's ROLE, so a consumer selects a section by meaning, never by index.
+ * 'seat_attestation' = the SN agreement section served as the per-member seat attestation. Rules (loader): only on a
+ * provider agreement, at most one section per role, an unknown role is refused, absent = an ordinary section.
+ * The role is NOT part of the accepted text (renderAgreementText = heading + body), so it never changes textSha256.
+ * Therefore MOVING the role to another section is a wording change for the attestation that the agreement fingerprint
+ * does not see: bump the agreement VERSION when you move it (attestSeat also re-checks version + section hash).
+ */
+export const AGREEMENT_SECTION_ROLES = ['seat_attestation'] as const;
+export type AgreementSectionRole = (typeof AGREEMENT_SECTION_ROLES)[number];
+
+export interface AgreementSection { heading: string; body: string; role?: AgreementSectionRole }
 
 export interface AgreementVersion {
   agreementId: string;
@@ -88,7 +99,7 @@ export interface AgreementCatalogue {
 
 interface RawAgreement {
   agreementId: string; kind: string; providerKey: string | null; version: string; status: string;
-  publishedAt: string; material?: boolean; title: string; sections: Array<{ heading: string; body: string }>;
+  publishedAt: string; material?: boolean; title: string; sections: Array<{ heading: string; body: string; role?: unknown }>;
   scopes?: string[];
 }
 
@@ -121,13 +132,24 @@ export function parseAgreement(raw: RawAgreement): AgreementVersion {
     throw new Error(`tpig agreement ${raw.agreementId}: sections must be non-empty heading/body pairs`);
   }
   if (!Number.isFinite(Date.parse(raw.publishedAt))) throw new Error(`tpig agreement ${raw.agreementId}: publishedAt is not a date`);
+  const roles = new Set<string>();
+  for (const s of raw.sections) {
+    if (!('role' in s) || s.role === undefined) continue;
+    if (typeof s.role !== 'string' || !(AGREEMENT_SECTION_ROLES as readonly string[]).includes(s.role)) {
+      throw new Error(`tpig agreement ${raw.agreementId}: unknown section role '${String(s.role)}'`);
+    }
+    if (raw.kind !== 'provider') throw new Error(`tpig agreement ${raw.agreementId}: a section role is allowed only on a provider agreement`);
+    if (roles.has(s.role)) throw new Error(`tpig agreement ${raw.agreementId}: more than one section with role '${s.role}'`);
+    roles.add(s.role);
+  }
   // Only the exact token 'approved' is approved; anything else (missing, 'APPROVED', 'pending') is a draft.
   const status: 'approved' | 'draft' = raw.status === 'approved' ? 'approved' : 'draft';
   const text = renderAgreementText(raw);
   return {
     agreementId: raw.agreementId, kind: raw.kind, providerKey: raw.kind === 'provider' ? raw.providerKey : null,
     version: raw.version, status, publishedAt: raw.publishedAt, material: raw.material !== false,
-    title: raw.title, sections: raw.sections.map((s) => ({ heading: s.heading, body: s.body })),
+    title: raw.title,
+    sections: raw.sections.map((s) => (s.role === undefined ? { heading: s.heading, body: s.body } : { heading: s.heading, body: s.body, role: s.role as AgreementSectionRole })),
     scopes: Array.isArray(raw.scopes) ? raw.scopes.filter((x) => typeof x === 'string') : [],
     text, textSha256: sha256Hex(text),
     placeholder: isPlaceholderAgreement(raw),
@@ -249,6 +271,11 @@ export function resolveProviderForEntryPoint(c: AgreementCatalogue, entryPoint: 
 
 export function resolveAgreement(c: AgreementCatalogue, agreementId: string): AgreementVersion | null {
   return c.agreements.get(agreementId) ?? null;
+}
+
+/** The section of `a` carrying `role` (at most one, loader-enforced), or null. */
+export function agreementSectionByRole(a: Pick<AgreementVersion, 'sections'>, role: AgreementSectionRole): AgreementSection | null {
+  return a.sections.find((s) => s.role === role) ?? null;
 }
 
 /**
