@@ -23,7 +23,7 @@ const ADMIN = '33333333-3333-4333-8333-333333333333';
 const NOW = new Date('2027-03-15T12:00:00.000Z');
 
 const approved = (over: Record<string, unknown> = {}) => ({
-  agreementId: 'provider-social-linkedin', kind: 'provider', providerKey: 'social:linkedin', version: 'v1', status: 'approved',
+  agreementId: 'provider-crm-hubspot', kind: 'provider', providerKey: 'crm:hubspot', version: 'v1', status: 'approved',
   publishedAt: '2027-03-01T00:00:00.000Z', material: true, title: 'LinkedIn test agreement',
   sections: [{ heading: 'Synthetic', body: 'Synthetic test text.' }], scopes: ['openid', 'w_member_social'], ...over,
 });
@@ -41,7 +41,7 @@ const row = (over: Partial<TpigLedgerRow> = {}, metaOver: Record<string, unknown
   return {
     id: '44444444-4444-4444-8444-444444444444', consent_version: 'v1', granted_by: ADMIN, granted_at: '2027-03-02T00:00:00.000Z',
     revoked_at: null, scope_snapshot: ['openid', 'w_member_social'],
-    metadata: { agreement_id: 'provider-social-linkedin', agreement_status: 'approved', text_sha256: a.textSha256, ...metaOver }, ...over,
+    metadata: { agreement_id: 'provider-crm-hubspot', agreement_status: 'approved', text_sha256: a.textSha256, ...metaOver }, ...over,
   };
 };
 
@@ -121,7 +121,7 @@ describe('catalogue', () => {
 describe('central decision (pure)', () => {
   const a = parseAgreement(approved() as never);
   const d = (rows: TpigLedgerRow[] | typeof LEDGER_UNREADABLE, extra: Record<string, unknown> = {}) =>
-    decideFromRows({ agreement: a, providerKey: 'social:linkedin', rows, now: NOW, ...extra });
+    decideFromRows({ agreement: a, providerKey: 'crm:hubspot', rows, now: NOW, ...extra });
 
   it('CONTROL: a current acceptance of the approved text is allowed', () => {
     expect(d([row()])).toMatchObject({ allowed: true, state: 'current', acceptedVersion: 'v1' });
@@ -137,7 +137,7 @@ describe('central decision (pure)', () => {
     expect(d([row({ revoked_at: '2027-03-10T00:00:00Z' }), row({ id: OLDER })])).toMatchObject({ allowed: true, state: 'current', consentRecordId: OLDER });
   });
   it('draft agreement -> draft_agreement, even with a current-looking acceptance', () => {
-    expect(decideFromRows({ agreement: parseAgreement(approved({ status: 'draft' }) as never), providerKey: 'social:linkedin', rows: [row()], now: NOW }))
+    expect(decideFromRows({ agreement: parseAgreement(approved({ status: 'draft' }) as never), providerKey: 'crm:hubspot', rows: [row()], now: NOW }))
       .toMatchObject({ allowed: false, state: 'draft_agreement' });
   });
   it('missing agreement -> agreement_unavailable', () => {
@@ -145,16 +145,16 @@ describe('central decision (pure)', () => {
   });
   it('a newer MATERIAL version -> superseded; an IMMATERIAL one keeps the acceptance current', () => {
     const v2 = parseAgreement(approved({ version: 'v2' }) as never);
-    expect(decideFromRows({ agreement: v2, providerKey: 'social:linkedin', rows: [row()], now: NOW })).toMatchObject({ allowed: false, state: 'superseded' });
+    expect(decideFromRows({ agreement: v2, providerKey: 'crm:hubspot', rows: [row()], now: NOW })).toMatchObject({ allowed: false, state: 'superseded' });
     const v2i = parseAgreement(approved({ version: 'v2', material: false }) as never);
-    expect(decideFromRows({ agreement: v2i, providerKey: 'social:linkedin', rows: [row()], now: NOW })).toMatchObject({ allowed: true, state: 'current_immaterial_update' });
+    expect(decideFromRows({ agreement: v2i, providerKey: 'crm:hubspot', rows: [row()], now: NOW })).toMatchObject({ allowed: true, state: 'current_immaterial_update' });
   });
   it('wording edited under the same version -> text_changed', () => {
     expect(d([row({}, { text_sha256: 'f'.repeat(64) })])).toMatchObject({ allowed: false, state: 'text_changed' });
   });
   it('a recorded acceptance of a DRAFT or of another agreement never counts', () => {
     expect(d([row({}, { agreement_status: 'draft' })])).toMatchObject({ allowed: false, state: 'required' });
-    expect(d([row({}, { agreement_id: 'provider-crm-hubspot' })])).toMatchObject({ allowed: false, state: 'required' });
+    expect(d([row({}, { agreement_id: 'provider-cms-wordpress' })])).toMatchObject({ allowed: false, state: 'required' });
   });
   it('requested scopes outside the accepted ones -> scope_not_accepted (material change)', () => {
     expect(d([row()], { requestedScopes: ['w_member_social', 'r_organization_admin'] }))
@@ -168,13 +168,13 @@ describe('central decision (service)', () => {
   const readOk = jest.fn(async () => [row()]);
 
   it('CONTROL: approved + accepted -> allowed, read for THIS company and the provider ledger platform', async () => {
-    const r = await decideIntegrationAgreement({ organizationId: ORG, providerKey: 'social:linkedin' }, { catalogue: c, read: readOk, now: () => NOW });
+    const r = await decideIntegrationAgreement({ organizationId: ORG, providerKey: 'crm:hubspot' }, { catalogue: c, read: readOk, now: () => NOW });
     expect(r).toMatchObject({ allowed: true, state: 'current' });
-    expect(readOk).toHaveBeenCalledWith(ORG, 'tpig_provider_agreement', 'tpig:social:linkedin');
+    expect(readOk).toHaveBeenCalledWith(ORG, 'tpig_provider_agreement', 'tpig:crm:hubspot');
   });
   it('tenant unresolved / provider unresolved / provider without an agreement file -> closed, ledger never read', async () => {
     const read = jest.fn(async () => [row()]);
-    expect((await decideIntegrationAgreement({ organizationId: 'not-a-uuid', providerKey: 'social:linkedin' }, { catalogue: c, read })).state).toBe('tenant_unresolved');
+    expect((await decideIntegrationAgreement({ organizationId: 'not-a-uuid', providerKey: 'crm:hubspot' }, { catalogue: c, read })).state).toBe('tenant_unresolved');
     expect((await decideIntegrationAgreement({ organizationId: ORG, providerKey: 'social:myspace' }, { catalogue: c, read })).state).toBe('provider_unresolved');
     expect((await decideIntegrationAgreement({ organizationId: ORG, providerKey: 'cms:ghost' }, { catalogue: c, read })).state).toBe('agreement_unavailable');
     expect(read).not.toHaveBeenCalled();
@@ -186,16 +186,16 @@ describe('central decision (service)', () => {
       expect(['draft_agreement', 'agreement_unavailable']).toContain(r.state);
     }
   });
-  it('an acceptance answers only ITS provider: LinkedIn accepted does not open HubSpot', async () => {
-    const c2 = cat([approved(), approved({ agreementId: 'provider-crm-hubspot', providerKey: 'crm:hubspot', scopes: [] })]);
-    const read = jest.fn(async (_o: string, _c: string, platform: string) => (platform === 'tpig:social:linkedin' ? [row()] : []));
-    expect((await decideIntegrationAgreement({ organizationId: ORG, providerKey: 'crm:hubspot' }, { catalogue: c2, read: read as never })).state).toBe('required');
+  it('an acceptance answers only ITS provider: HubSpot accepted does not open WordPress', async () => {
+    const c2 = cat([approved(), approved({ agreementId: 'provider-cms-wordpress', providerKey: 'cms:wordpress', scopes: [] })]);
+    const read = jest.fn(async (_o: string, _c: string, platform: string) => (platform === 'tpig:crm:hubspot' ? [row()] : []));
+    expect((await decideIntegrationAgreement({ organizationId: ORG, providerKey: 'cms:wordpress' }, { catalogue: c2, read: read as never })).state).toBe('required');
   });
   it('a provider key that does not own the entry point fails closed', async () => {
-    expect((await decideIntegrationAgreement({ organizationId: ORG, providerKey: 'social:linkedin', entryPoint: 'oauth:x' }, { catalogue: c, read: readOk })).state).toBe('provider_unresolved');
+    expect((await decideIntegrationAgreement({ organizationId: ORG, providerKey: 'crm:hubspot', entryPoint: 'oauth:x' }, { catalogue: c, read: readOk })).state).toBe('provider_unresolved');
   });
   it('a throwing read is unreadable, never allowed', async () => {
-    const r = await decideIntegrationAgreement({ organizationId: ORG, providerKey: 'social:linkedin' }, { catalogue: c, read: async () => { throw new Error('boom'); } });
+    const r = await decideIntegrationAgreement({ organizationId: ORG, providerKey: 'crm:hubspot' }, { catalogue: c, read: async () => { throw new Error('boom'); } });
     expect(r).toMatchObject({ allowed: false, state: 'unreadable' });
   });
   it('general acknowledgement: repository draft closes; approved + accepted opens', async () => {
@@ -218,22 +218,22 @@ describe('enforcement mode', () => {
   });
   it('off: nothing is read; observe: read and logged, never blocks', async () => {
     const read = jest.fn(async () => []);
-    expect(await assertIntegrationAgreement({ organizationId: ORG, providerKey: 'social:linkedin' }, { catalogue: c, read, env: {} })).toEqual({ mode: 'off', decision: null });
+    expect(await assertIntegrationAgreement({ organizationId: ORG, providerKey: 'crm:hubspot' }, { catalogue: c, read, env: {} })).toEqual({ mode: 'off', decision: null });
     expect(read).not.toHaveBeenCalled();
     const log = jest.fn();
-    const r = await assertIntegrationAgreement({ organizationId: ORG, providerKey: 'social:linkedin' }, { catalogue: c, read, env: { TPIG_ENFORCEMENT_MODE: 'observe', TPIG_ENFORCED_CATEGORIES: 'social' }, log });
+    const r = await assertIntegrationAgreement({ organizationId: ORG, providerKey: 'crm:hubspot' }, { catalogue: c, read, env: { TPIG_ENFORCEMENT_MODE: 'observe', TPIG_ENFORCED_CATEGORIES: 'crm' }, log });
     expect(r.decision!.state).toBe('required');
-    expect(log).toHaveBeenCalledWith({ provider: 'social:linkedin', state: 'required', allowed: false });
+    expect(log).toHaveBeenCalledWith({ provider: 'crm:hubspot', state: 'required', allowed: false });
   });
   it('enforce: required -> 403, unreadable -> 503, allowed passes', async () => {
-    const env = { TPIG_ENFORCEMENT_MODE: 'enforce', TPIG_ENFORCED_CATEGORIES: 'social' };
-    const e1 = await assertIntegrationAgreement({ organizationId: ORG, providerKey: 'social:linkedin' }, { catalogue: c, read: async () => [], env }).catch((e) => e);
+    const env = { TPIG_ENFORCEMENT_MODE: 'enforce', TPIG_ENFORCED_CATEGORIES: 'crm' };
+    const e1 = await assertIntegrationAgreement({ organizationId: ORG, providerKey: 'crm:hubspot' }, { catalogue: c, read: async () => [], env }).catch((e) => e);
     expect(e1).toBeInstanceOf(TpigAgreementRequired);
     expect(tpigErrorResponse(e1)).toMatchObject({ status: 403, body: { error: 'INTEGRATION_AGREEMENT_REQUIRED', state: 'required' } });
-    const e2 = await assertIntegrationAgreement({ organizationId: ORG, providerKey: 'social:linkedin' }, { catalogue: c, read: async () => LEDGER_UNREADABLE, env }).catch((e) => e);
+    const e2 = await assertIntegrationAgreement({ organizationId: ORG, providerKey: 'crm:hubspot' }, { catalogue: c, read: async () => LEDGER_UNREADABLE, env }).catch((e) => e);
     expect(e2).toBeInstanceOf(TpigAgreementUnreadable);
     expect(tpigErrorResponse(e2)!.status).toBe(503);
-    const ok = await assertIntegrationAgreement({ organizationId: ORG, providerKey: 'social:linkedin' }, { catalogue: c, read: async () => [row()], env, now: () => NOW });
+    const ok = await assertIntegrationAgreement({ organizationId: ORG, providerKey: 'crm:hubspot' }, { catalogue: c, read: async () => [row()], env, now: () => NOW });
     expect(ok.decision!.allowed).toBe(true);
   });
 });
@@ -242,7 +242,7 @@ describe('acceptance (D-2)', () => {
   const c = cat([approved(), generalApproved()], { onboardingPlatforms: { selection: ['linkedin', 'x'], candidates: {} } });
   const a = parseAgreement(approved() as never);
   const base = {
-    organizationId: ORG, userId: ADMIN, kind: 'provider' as const, providerKey: 'social:linkedin', shownVersion: 'v1',
+    organizationId: ORG, userId: ADMIN, kind: 'provider' as const, providerKey: 'crm:hubspot', shownVersion: 'v1',
     shownTextSha256: a.textSha256, legalCompanyName: '  Acme Holdings Ltd ', authorityConfirmed: true, acceptedByName: 'Ada Admin',
     timezone: 'Asia/Kolkata', idempotencyKey: 'client-key-0001',
   };
@@ -251,10 +251,10 @@ describe('acceptance (D-2)', () => {
   it('CONTROL: a Company Admin with the declaration records ONE atomic acceptance with every D-2 field', async () => {
     const record = jest.fn(async () => ok);
     const r = await acceptIntegrationAgreement(base, { catalogue: c, isAdmin: async () => true, readRows: async () => [], record, now: () => NOW });
-    expect(r).toMatchObject({ ...ok, agreementId: 'provider-social-linkedin', agreementVersion: 'v1' });
+    expect(r).toMatchObject({ ...ok, agreementId: 'provider-crm-hubspot', agreementVersion: 'v1' });
     const p = (record.mock.calls[0] as unknown as [Record<string, unknown>])[0];
     expect(p).toMatchObject({
-      organization_id: ORG, accepted_by: ADMIN, agreement_kind: 'provider', platform: 'tpig:social:linkedin', provider_key: 'social:linkedin',
+      organization_id: ORG, accepted_by: ADMIN, agreement_kind: 'provider', platform: 'tpig:crm:hubspot', provider_key: 'crm:hubspot',
       agreement_version: 'v1', agreement_status: 'approved', accepted_text: a.text, text_sha256: a.textSha256,
       legal_company_name: 'Acme Holdings Ltd', accepted_by_name: 'Ada Admin', accepted_timezone: 'Asia/Kolkata',
       authority_declaration: 'I confirm that I am authorised to accept this agreement and bind Acme Holdings Ltd to its applicable terms.',
@@ -282,7 +282,7 @@ describe('acceptance (D-2)', () => {
   });
 
   it('a DRAFT agreement can never be accepted (repository catalogue)', async () => {
-    const draft = loadAgreementCatalogue().agreements.get('provider-social-linkedin')!;
+    const draft = loadAgreementCatalogue().agreements.get('provider-crm-hubspot')!;
     const e = await acceptIntegrationAgreement({ ...base, shownVersion: draft.version, shownTextSha256: draft.textSha256 }, { isAdmin: async () => true, readRows: async () => [], record: jest.fn() }).catch((x) => x);
     expect(e.code).toBe('agreement_not_approved');
   });
@@ -364,9 +364,9 @@ describe('transition (D-4 mechanism, inactive)', () => {
       { transition: policy });
     const t = { tenantCreatedAt: existing.tenantCreatedAt, integrationEstablishedAt: existing.integrationEstablishedAt };
     const now = () => new Date('2027-04-10T00:00:00Z');
-    expect((await decideIntegrationAgreement({ organizationId: ORG, providerKey: 'social:linkedin', transition: t }, { catalogue: c, read: async () => [], now })).state).toBe('transition_grace');
+    expect((await decideIntegrationAgreement({ organizationId: ORG, providerKey: 'crm:hubspot', transition: t }, { catalogue: c, read: async () => [], now })).state).toBe('transition_grace');
     expect((await decideIntegrationAgreement({ organizationId: ORG, providerKey: 'salesnav:linkedin_sales_navigator', transition: t }, { catalogue: c, read: async () => [], now })).state).toBe('required');
     // CONTROL: no transition context (a new connection) -> required.
-    expect((await decideIntegrationAgreement({ organizationId: ORG, providerKey: 'social:linkedin' }, { catalogue: c, read: async () => [], now })).state).toBe('required');
+    expect((await decideIntegrationAgreement({ organizationId: ORG, providerKey: 'crm:hubspot' }, { catalogue: c, read: async () => [], now })).state).toBe('required');
   });
 });

@@ -15,7 +15,6 @@
 import { createHash } from 'crypto';
 import catalogueJson from '../../../config/integration-agreements/catalogue.json';
 import tpigGeneral from '../../../config/integration-agreements/agreements/tpig-general.json';
-import socialLinkedin from '../../../config/integration-agreements/agreements/provider-social-linkedin.json';
 import crmHubspot from '../../../config/integration-agreements/agreements/provider-crm-hubspot.json';
 import salesNav from '../../../config/integration-agreements/agreements/provider-salesnav-linkedin_sales_navigator.json';
 
@@ -87,7 +86,7 @@ interface RawAgreement {
 
 /** Registered agreement texts. Counsel-approved text = a new JSON file (new version, status 'approved') + one line here. */
 export const AGREEMENT_SOURCES: readonly RawAgreement[] = [
-  tpigGeneral as RawAgreement, socialLinkedin as RawAgreement, crmHubspot as RawAgreement, salesNav as RawAgreement,
+  tpigGeneral as RawAgreement, crmHubspot as RawAgreement, salesNav as RawAgreement,
 ];
 
 /** Deterministic plain-text rendering: the EXACT text a signer sees, stores and later verifies. */

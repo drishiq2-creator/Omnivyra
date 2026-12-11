@@ -26,7 +26,7 @@ const ID_A = '44444444-4444-4444-8444-44444444000a';
 const ID_B = '44444444-4444-4444-8444-44444444000b';
 
 const source = (body: string) => ({
-  agreementId: 'provider-social-linkedin', kind: 'provider', providerKey: 'social:linkedin', version: 'v1', status: 'approved',
+  agreementId: 'provider-crm-hubspot', kind: 'provider', providerKey: 'crm:hubspot', version: 'v1', status: 'approved',
   publishedAt: '2027-03-01T00:00:00.000Z', material: true, title: 'LinkedIn test agreement',
   sections: [{ heading: 'Synthetic', body }], scopes: ['openid'],
 });
@@ -37,16 +37,16 @@ const catB = loadAgreementCatalogue(catalogueJson as never, [source('Text B, cha
 
 const row = (id: string, sha: string, grantedAt: string, revokedAt: string | null = null, version = 'v1'): TpigLedgerRow => ({
   id, consent_version: version, granted_by: ADMIN, granted_at: grantedAt, revoked_at: revokedAt, scope_snapshot: ['openid'],
-  metadata: { agreement_id: 'provider-social-linkedin', agreement_status: 'approved', text_sha256: sha, idempotency_key: `${ADMIN}:${id}` },
+  metadata: { agreement_id: 'provider-crm-hubspot', agreement_status: 'approved', text_sha256: sha, idempotency_key: `${ADMIN}:${id}` },
 });
-const decide = (a: typeof textA, rows: TpigLedgerRow[]) => decideFromRows({ agreement: a, providerKey: 'social:linkedin', rows, now: NOW });
+const decide = (a: typeof textA, rows: TpigLedgerRow[]) => decideFromRows({ agreement: a, providerKey: 'crm:hubspot', rows, now: NOW });
 const accept = (c: typeof catA, a: typeof textA, rows: TpigLedgerRow[], record: jest.Mock) => acceptIntegrationAgreement({
-  organizationId: ORG, userId: ADMIN, kind: 'provider', providerKey: 'social:linkedin', shownVersion: 'v1', shownTextSha256: a.textSha256,
+  organizationId: ORG, userId: ADMIN, kind: 'provider', providerKey: 'crm:hubspot', shownVersion: 'v1', shownTextSha256: a.textSha256,
   legalCompanyName: 'Acme', authorityConfirmed: true, acceptedByName: 'Ada', timezone: 'UTC', idempotencyKey: 'key-new-0001',
 }, { catalogue: c, isAdmin: async () => true, readRows: async () => rows, record, now: () => NOW });
 const ok = { replayed: false, consentRecordId: '66666666-6666-4666-8666-666666666666', documentId: '77777777-7777-4777-8777-777777777777' };
 const withPlatform = (r: TpigLedgerRow): ConsentRowWithPlatform =>
-  ({ ...r, platform: 'tpig:social:linkedin', capability: 'tpig_provider_agreement', revoked_by: r.revoked_at ? ADMIN : null });
+  ({ ...r, platform: 'tpig:crm:hubspot', capability: 'tpig_provider_agreement', revoked_by: r.revoked_at ? ADMIN : null });
 
 describe('option (i): current = ANY live row matching the current (version, text)', () => {
   it('scenario check: the two texts really differ', () => {
