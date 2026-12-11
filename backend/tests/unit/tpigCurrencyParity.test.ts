@@ -10,6 +10,16 @@
  * attestation Node still honours; the §7 displays name it). The ONLY exceptions are fixture.knownSqlLooser, the
  * pre-existing 060 gap (G-SEATS060 F-3: the database cannot see the catalogue's current version / text), pinned by name
  * so any NEW looser case turns this suite red; the Node run gate and the §7 displays refuse / show 0 for them.
+ *
+ * KNOWN, DOCUMENTED (G F5 on §3, 2026-12-12 - documentation only, no migration change): the attestation WORDING
+ * currency is Node-only too. 060's SQL (20270316000060 salesnav_allowance_limits v_sum, :245, and the per-account
+ * status) never reads consent_text_version, so a seat attested under wording that has since changed (agreement still
+ * current) is still COUNTED by the database. Node refuses it: the seat-evidence adapter answers 'unverified' /
+ * 'attestation_wording_changed' (seatEvidence.ts), so the run gate closes the run before any reservation
+ * (loop.ts:191-203, evaluateExecutionGovernance) and every §7 display shows 0 + that word (allowanceDisplay.ts; the
+ * Company Admin eligible-allocation total excludes it, allocationRoutes.ts). It is NOT a case of this fixture: the
+ * fixture holds the wording constant (see wordingCat), so knownSqlLooser stays exactly F-3. The database-side
+ * consequence is display-only (the company sum may include a seat no run can use).
  */
 import fixture from '../fixtures/tpigCurrencyParity.json';
 import { decideFromRows } from '../../services/tpig/governanceService';

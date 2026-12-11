@@ -94,6 +94,34 @@ describe('the Team seats panel', () => {
     fireEvent.click(screen.getByTestId(`team-seat-${M2}-attest`));
     expect(await screen.findByTestId('team-seats-error')).toHaveTextContent(text);
   });
+  // G F1 on §3: an attested seat that no longer COUNTS says so and offers Renew (never a plain "Attested")
+  it.each([
+    ['wording_changed', /Lapsed: the attestation wording changed - renew it/],
+    ['agreement_lapsed', /Lapsed: accept the current Sales Navigator agreement, then renew/],
+    ['unreadable', /Attested - could not be checked/],
+  ])('a verified seat with currency %s is shown as such, with a Renew control', async (currency, text) => {
+    const l = listing();
+    (l.members[0] as Record<string, unknown>).currency = currency;
+    serve(json(200, l));
+    render(<SalesNavTeamSeatsPanel companyId={COMPANY} />);
+    expect(await screen.findByTestId(`team-seat-${M1}-state`)).toHaveTextContent(text);
+    expect(screen.getByTestId(`team-seat-${M1}-attest`)).toHaveTextContent('Renew');
+  });
+  it('CONTROL: currency current -> "Attested"', async () => {
+    const l = listing();
+    (l.members[0] as Record<string, unknown>).currency = 'current';
+    serve(json(200, l));
+    render(<SalesNavTeamSeatsPanel companyId={COMPANY} />);
+    expect(await screen.findByTestId(`team-seat-${M1}-state`)).toHaveTextContent(/^Attested$/);
+  });
+  // G F6 on §3: the paid-through date is a UTC calendar day - labelled so, and no earlier than today (UTC)
+  it('the paid-through input is labelled UTC and cannot pick a day before today (UTC)', async () => {
+    serve(json(200, listing()));
+    render(<SalesNavTeamSeatsPanel companyId={COMPANY} />);
+    const input = await screen.findByTestId(`team-seat-${M2}-paid-through`);
+    expect(input).toHaveAttribute('min', new Date().toISOString().slice(0, 10));
+    expect(screen.getAllByText(/Seat paid through \(UTC\)/).length).toBeGreaterThan(0);
+  });
   it('revoke is offered for an attested account', async () => {
     const posted: Array<Record<string, unknown>> = [];
     serve(json(200, listing()), (b) => { posted.push(b); return json(200, { ok: true, eligibility: { state: 'unverified' } }); });

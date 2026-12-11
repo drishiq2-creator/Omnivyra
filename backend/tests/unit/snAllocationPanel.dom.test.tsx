@@ -67,6 +67,17 @@ it('G-REL-1: the 060 refusal attestation_agreement_lapsed has a plain label (nev
   expect(screen.getByTestId(`allocation-row-${K2}`)).toHaveTextContent('0 today: suspended by your company');   // control
 });
 
+it('G F1 on §3: attestation_wording_changed has a plain label naming the remedy (renew the attestation)', async () => {
+  const K5 = 'acct_00000000000000000000aaa5';
+  mockApiFetch.mockResolvedValueOnce(json(200, { ...VIEW, accounts: [...VIEW.accounts,
+    { accountKey: K5, label: 'LinkedIn account ending 0005', state: 'verified', dailyAllocation: null, suspended: false, allowance: 0, usedToday: 0, refusal: 'attestation_wording_changed' }] }));
+  render(<SalesNavAllocationPanel companyId={COMPANY} isCompanyAdmin />);
+  open();
+  const row = await screen.findByTestId(`allocation-row-${K5}`);
+  expect(row).toHaveTextContent('0 today: Seat attestation paused: the attestation wording changed. Renew the attestation in Team seats.');
+  expect(row).not.toHaveTextContent('attestation_wording_changed');
+});
+
 it('owner §7: attestation_newer_acceptance_live has a plain label naming the recovery (never the raw word)', async () => {
   const K4 = 'acct_00000000000000000000aaa4';
   mockApiFetch.mockResolvedValueOnce(json(200, { ...VIEW, accounts: [...VIEW.accounts,

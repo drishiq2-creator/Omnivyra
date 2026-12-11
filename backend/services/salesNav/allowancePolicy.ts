@@ -598,28 +598,37 @@ export async function attestSeat(
     // CT D-B: the EVIDENCE first - which limit bound and the paid-through date, in audit_events, in this request. A failed
     // write refuses the attestation (no attested seat without its evidence; nothing below runs). PL-267 moves the
     // paid-through date into its own column + CHECK before GA.
+    // G F3 on §3: the row records an ATTEMPT ('...attempted'), written before the eligibility write; if that write then
+    // fails, a best-effort '...write_failed' row with the same metadata marks the attempt as not recorded.
+    const evidence = {
+      company_id: input.organizationId, actor_user_id: actor.userId, actor_type: 'user',
+      resource_type: 'salesnav_account_eligibility', resource_id: null, severity: 'info',
+      metadata: {
+        member_id: member, evidence_ref: input.evidenceRef, paid_through: input.paidThrough, term_days: termDays, binding_limit: bindingLimit,
+        expires_at: expiresAt, consent_text_version: wording.version, agreement_version: d.acceptedVersion, tpig_consent_record_id: d.consentRecordId,
+      },
+    };
     try {
-      const a = await table('audit_events').insert({
-        company_id: input.organizationId, actor_user_id: actor.userId, actor_type: 'user', action: 'salesnav.seat_attestation.recorded',
-        resource_type: 'salesnav_account_eligibility', resource_id: null, severity: 'info',
-        metadata: {
-          member_id: member, evidence_ref: input.evidenceRef, paid_through: input.paidThrough, term_days: termDays, binding_limit: bindingLimit,
-          expires_at: expiresAt, consent_text_version: wording.version, agreement_version: d.acceptedVersion, tpig_consent_record_id: d.consentRecordId,
-        },
-      }) as DbResult;
+      const a = await table('audit_events').insert({ ...evidence, action: 'salesnav.seat_attestation.attempted' }) as DbResult;
       if (!a || a.error) return { ok: false, error: 'EVIDENCE_NOT_RECORDED' };
     } catch { return { ok: false, error: 'EVIDENCE_NOT_RECORDED' }; }
+    const markFailed = async () => {
+      try { await table('audit_events').insert({ ...evidence, severity: 'warning', action: 'salesnav.seat_attestation.write_failed' }); } catch { /* best effort */ }
+    };
     const patch = {
       mechanism: SALESNAV_COMPANY_ADMIN_ATTESTATION_MECHANISM, verified_by: actor.userId, evidence_ref: input.evidenceRef,
       verified_at: now.toISOString(), expires_at: expiresAt,
       revoked_at: null, revoked_by: null, tpig_consent_record_id: d.consentRecordId, agreement_version: d.acceptedVersion,
       consent_text_version: wording.version, consent_text_hash: wording.sha256, ...stamp(actor),
     };
-    const r = existing.length
-      ? await table(ELIGIBILITY).update(patch).eq('organization_id', input.organizationId).eq('member_id', member)
-        .eq('provider', PROVIDER).eq('product', PRODUCT) as DbResult
-      : await table(ELIGIBILITY).insert({ organization_id: input.organizationId, member_id: member, provider: PROVIDER, product: PRODUCT, ...patch }) as DbResult;
-    if (r.error) return eligibilityWriteError(r.error);
+    let r: DbResult;
+    try {
+      r = existing.length
+        ? await table(ELIGIBILITY).update(patch).eq('organization_id', input.organizationId).eq('member_id', member)
+          .eq('provider', PROVIDER).eq('product', PRODUCT) as DbResult
+        : await table(ELIGIBILITY).insert({ organization_id: input.organizationId, member_id: member, provider: PROVIDER, product: PRODUCT, ...patch }) as DbResult;
+    } catch { await markFailed(); return fail('WRITE_FAILED'); }
+    if (!r || r.error) { await markFailed(); return r ? eligibilityWriteError(r.error) : fail('WRITE_FAILED'); }
     return { ok: true, expiresAt, bindingLimit, paidThrough: input.paidThrough as string };
   } catch { return fail('WRITE_FAILED'); }
 }

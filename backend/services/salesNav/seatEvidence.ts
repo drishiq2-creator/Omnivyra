@@ -15,6 +15,9 @@
  *                     under -> verified (mechanism COMPANY_ADMIN_ATTESTATION_MECHANISM);
  *                     anything else (withdrawn, superseded / a version change, a newer acceptance, another version)
  *                     -> unverified, reason 'attestation_agreement_lapsed';
+ *                     §3 (G F1/F4 2026-12-12): the agreement current but the attestation WORDING is not (an edited or
+ *                     moved section, or no approved section) -> unverified, reason 'attestation_wording_changed'
+ *                     (remedy: renew the attestation); a catalogue that cannot be read -> unreadable;
  *                     an unreadable decision or a throw -> unreadable. Super Admin evidence never asks TPIG.
  *   unverified    ->  unverified   (no record, or a REVOKED record; never 'free_account' on this path)
  *   expired       ->  expired
@@ -50,7 +53,7 @@ const SEAT_MECHANISMS: readonly string[] = [SUPER_ADMIN_SEAT_EVIDENCE_MECHANISM,
 export interface SeatEvidenceAnswer extends SubscriptionEvidence {
   readonly evidenceRef: string | null;
   /** 060: set ONLY when an attestation does not count because its TPIG acceptance is no longer the current one. */
-  readonly reason?: 'attestation_agreement_lapsed';
+  readonly reason?: 'attestation_agreement_lapsed' | 'attestation_wording_changed';
 }
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const defaultDecide: DecideAgreement = async (req) => (await import('../tpig/governanceService')).decideIntegrationAgreement(req);
@@ -97,14 +100,21 @@ export function seatEvidenceSubscriptionPort(
           let d: Awaited<ReturnType<DecideAgreement>>;
           try { d = await decide({ organizationId, providerKey: SALESNAV_TPIG_PROVIDER }); } catch { return mint(UNREADABLE); }
           if (!d || typeof d !== 'object' || d.state === 'unreadable') return mint(UNREADABLE);
-          // §3 (G N2): ...and only under the CURRENT attestation wording - a moved / edited seat_attestation section (a new
-          // version by construction) or no approved section at all lapses it, even without an agreement-version bump
+          const lapsed = (reason: 'attestation_agreement_lapsed' | 'attestation_wording_changed') =>
+            mint({ state: 'unverified', mechanism: COMPANY_ADMIN_ATTESTATION_MECHANISM, verifiedAt: null, expiresAt: null, evidenceRef: ref, reason });
+          // G F1 order: the AGREEMENT first (remedy: accept it again) ...
+          if (d.allowed !== true || d.consentRecordId !== c.tpigConsentRecordId || d.acceptedVersion !== c.agreementVersion) {
+            return lapsed('attestation_agreement_lapsed');
+          }
+          // §3 (G N2): ...then the CURRENT attestation wording - a moved / edited seat_attestation section (a new version by
+          // construction) or no approved section at all lapses it (remedy: renew the attestation). G F4: a catalogue that
+          // cannot be read is UNREADABLE, never "lapsed".
           const wording = seatAttestationText(catalogue);
-          const wordingCurrent = wording.status === 'ok' && typeof c.consentTextVersion === 'string' && c.consentTextVersion === wording.version;
-          if (wordingCurrent && d.allowed === true && d.consentRecordId === c.tpigConsentRecordId && d.acceptedVersion === c.agreementVersion) {
+          if (wording.status !== 'ok' && wording.reason === 'catalogue_unreadable') return mint(UNREADABLE);
+          if (wording.status === 'ok' && typeof c.consentTextVersion === 'string' && c.consentTextVersion === wording.version) {
             return mint({ state: 'verified', mechanism: COMPANY_ADMIN_ATTESTATION_MECHANISM, verifiedAt: c.verifiedAt, expiresAt: c.expiresAt, evidenceRef: ref });
           }
-          return mint({ state: 'unverified', mechanism: COMPANY_ADMIN_ATTESTATION_MECHANISM, verifiedAt: null, expiresAt: null, evidenceRef: ref, reason: 'attestation_agreement_lapsed' });
+          return lapsed('attestation_wording_changed');
         }
         case 'expired': {
           const mechanism = c.mechanism === COMPANY_ADMIN_ATTESTATION_MECHANISM ? COMPANY_ADMIN_ATTESTATION_MECHANISM : SUPER_ADMIN_SEAT_EVIDENCE_MECHANISM;

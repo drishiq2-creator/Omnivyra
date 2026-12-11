@@ -324,6 +324,23 @@ describe('owner §7: the allocation view applies the seat / agreement currency c
   });
 });
 
+// G F1 on §3 (2026-12-12): the attestation WORDING changed (the agreement is still current). 060's SQL cannot see the
+// wording version, so the database still counts the seat (F5, documented); the display shows 0 + its own reason and
+// the eligible-allocation total does not count it.
+describe('G F1: a wording-changed attestation shows 0 + attestation_wording_changed and is not counted', () => {
+  const wordingChanged = { async readMemberSubscriptionEligibility() {
+    return { state: 'unverified', mechanism: 'company_admin_seat_attestation', verifiedAt: null, expiresAt: null, evidenceRef: 'CA-1', reason: 'attestation_wording_changed' };
+  } };
+  it('database counts it (150); the view shows 0 + attestation_wording_changed; total 0', async () => {
+    const e = await env({ [ORG]: 'COMPANY_ADMIN' });
+    const superActor = await resolveAllowanceActor(call('GET').req, call('GET').res, { organizationId: ORG }, { userCompanyRole: async () => ({ role: 'SUPER_ADMIN', userId: SUPER_ID }) });
+    expect(await recordSeatEvidence(superActor!, { organizationId: ORG, memberId: M1, evidenceRef: 'SN-SEAT-WC', expiresAt: '2027-06-01T00:00:00Z' }, e.store)).toEqual({ ok: true });
+    const g = await get({ ...e.deps, subscription: wordingChanged } as never);
+    expect(g._json.accounts[0]).toMatchObject({ allowance: 0, refusal: 'attestation_wording_changed' });
+    expect(g._json.company.eligibleAllocationTotal).toBe(0);
+  });
+});
+
 describe('owner §7: the allocation view names the SQL-side lapse the app does not see (revert loop)', () => {
   const RL = 'revert_loop_live_A_live_B_catalogue_A';
   const lapsed = (e: Awaited<ReturnType<typeof env>>) => ({ ...e.store, rpc: (async (fn: string) => (fn === 'salesnav_allowance_status'

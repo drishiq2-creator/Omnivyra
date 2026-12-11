@@ -3,16 +3,21 @@
  * COMPANY ADMIN seat-attestation route. Company admins only, for their OWN company:
  *
  *   GET  /api/salesnav/seat-attestation?companyId=<uuid>
- *        -> { members: [{ memberId, state, mechanism, verifiedAt, expiresAt, evidenceRef, dailyAllocation, suspended }],
+ *        -> { members: [{ memberId, state, mechanism, verifiedAt, expiresAt, evidenceRef, dailyAllocation, suspended,
+ *                         currency? }],   (G F1 on §3: on a verified seat - 'current' | 'agreement_lapsed' |
+ *                         'wording_changed' | 'unreadable', the run gate's own seat-evidence adapter asked now)
  *             agreement: { accepted, state, agreementVersion },          (TPIG's decision for Sales Navigator, now)
- *             attestationText: { version, text, sha256 },                (the wording the server will check)
+ *             attestationText: { version, text, sha256 } | null,         (the wording the server will check; null +
+ *             attestationTextUnavailable: <reason> while no approved seat_attestation section exists)
  *             defaults: { termDays: 365, maxTermDays: 400 } }
  *   POST /api/salesnav/seat-attestation?companyId=<uuid>
- *        { memberId, action: 'attest' | 'renew', evidenceRef, consentTextVersion, consentTextHash, termDays? }
+ *        { memberId, action: 'attest' | 'renew', evidenceRef, consentTextVersion, consentTextHash, paidThrough, termDays? }
+ *          (paidThrough: REQUIRED, a real UTC calendar day YYYY-MM-DD, today or later; the attestation never outlasts it)
  *        { memberId, action: 'revoke' }
- *        -> { ok: true, eligibility }  |  { error }  (403 FORBIDDEN, 400 INVALID / CONSENT_TEXT_MISMATCH, 404 NOT_OWNED,
- *           409 NO_RECORD / AGREEMENT_NOT_ACCEPTED / SUPER_ADMIN_REVOKED / EVIDENCE_HISTORY_FULL,
- *           422 NEW_EVIDENCE_REQUIRED, 503 UNREADABLE / WRITE_FAILED)
+ *        -> { ok: true, attestation?: { expiresAt, bindingLimit: 'term' | 'paid_through', paidThrough }, eligibility }
+ *           |  { error }  (403 FORBIDDEN, 400 INVALID / CONSENT_TEXT_MISMATCH, 404 NOT_OWNED,
+ *           409 NO_RECORD / AGREEMENT_NOT_ACCEPTED / ATTESTATION_TEXT_UNAVAILABLE / SUPER_ADMIN_REVOKED /
+ *           EVIDENCE_HISTORY_FULL, 422 NEW_EVIDENCE_REQUIRED, 503 UNREADABLE / WRITE_FAILED / EVIDENCE_NOT_RECORDED)
  *
  * Two server-side checks, both from the session, before anything is read or written:
  *   1. requireTenant (TenantGuard.requireTenantAccess): the caller belongs to companyId;
@@ -30,6 +35,8 @@ import {
 } from '../../services/salesNav/allowancePolicy';
 import { canonicalMemberId } from '../../services/salesNav/contract';
 import { seatAttestationText } from '../../services/salesNav/seatAttestationText';
+import { seatEvidenceSubscriptionPort } from '../../services/salesNav/seatEvidence';
+import type { MemberSubscriptionEligibilityPort } from '../../services/salesNav/accountEligibilityGate';
 import type { AgreementCatalogue } from '../../services/tpig/agreementCatalogue';
 import type { SalesNavStoreDeps } from '../../services/salesNav/store';
 
@@ -41,6 +48,16 @@ export interface SeatAttestationDeps extends AllowanceActorDeps {
   readonly rateLimit?: (req: NextApiRequest, res: NextApiResponse) => Promise<boolean>;
   /** §3: the agreement catalogue the attestation wording comes from (default: the repository's). Tests only. */
   readonly catalogue?: AgreementCatalogue;
+  /** G F1: the seat-evidence port asked for each verified seat's currency (default: seatEvidence's, over this store). */
+  readonly subscription?: MemberSubscriptionEligibilityPort;
+}
+export type SeatCurrency = 'current' | 'agreement_lapsed' | 'wording_changed' | 'unreadable';
+function currencyOf(a: unknown): SeatCurrency {
+  const e = (a && typeof a === 'object' ? a : {}) as { state?: unknown; reason?: unknown };
+  if (e.state === 'verified') return 'current';
+  if (e.reason === 'attestation_agreement_lapsed') return 'agreement_lapsed';
+  if (e.reason === 'attestation_wording_changed') return 'wording_changed';
+  return 'unreadable';
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -69,8 +86,18 @@ export async function seatAttestationHandler(req: NextApiRequest, res: NextApiRe
   const decideAgreement = deps.decideAgreement ?? defaultDecide;
 
   if (req.method === 'GET') {
-    const members = await listSeatEligibility(companyId, store);
-    if (members === 'unreadable') return res.status(503).json({ error: 'UNREADABLE' });
+    const listed = await listSeatEligibility(companyId, store);
+    if (listed === 'unreadable') return res.status(503).json({ error: 'UNREADABLE' });
+    // G F1 on §3: a verified seat says whether it still COUNTS - the run gate's own adapter, asked now - so a lapsed
+    // attestation shows "Lapsed, renew" and never a plain "Attested"
+    const port = deps.subscription ?? seatEvidenceSubscriptionPort(store, undefined, decideAgreement, deps.catalogue);
+    const members = [];
+    for (const m of listed) {
+      if (m.state !== 'verified') { members.push(m); continue; }
+      let a: unknown;
+      try { a = await port.readMemberSubscriptionEligibility(companyId, m.memberId); } catch { a = null; }
+      members.push({ ...m, currency: currencyOf(a) });
+    }
     let agreement: { accepted: boolean; state: string; agreementVersion: string | null };
     try {
       const d = await decideAgreement({ organizationId: companyId, providerKey: SALESNAV_TPIG_PROVIDER });
