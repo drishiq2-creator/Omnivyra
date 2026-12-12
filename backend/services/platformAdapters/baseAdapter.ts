@@ -38,6 +38,12 @@ export type FetchCommentsParams = {
   accessToken: string;
   /** Override for COMMENT_FETCH_TIMEOUT_MS (tests). */
   timeoutMs?: number;
+  /**
+   * PL-265: the company the read is charged to (social_accounts.company_id of the post's account). Read by the
+   * YouTube adapter only: its comment read is metered under this company, and a read without one is refused before
+   * any request (YT_METER_NO_TENANT). Other adapters ignore it.
+   */
+  organizationId?: string | null;
 };
 
 export type PlatformCredentials = {

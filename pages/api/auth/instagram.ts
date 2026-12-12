@@ -12,6 +12,10 @@ const INSTAGRAM_SCOPES: readonly string[] = [
   'pages_show_list',
   'pages_read_engagement',
   'instagram_basic',
+  // Reading and replying to comments on the account's media (Engagement Command
+  // Center). Requested here so ONE Instagram connect covers publishing AND
+  // comments; before, only the community-AI connector asked for it.
+  'instagram_manage_comments',
   'instagram_manage_insights',
   'instagram_content_publish',
   'business_management',

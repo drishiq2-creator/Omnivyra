@@ -118,9 +118,26 @@ export async function publishToPinterest(
     };
   }
 
+  // G-03/G-04: a standard pin carries ONE image. Publishing only the first of several
+  // images (and, before, reusing the second URL as the pin's destination link)
+  // silently changed what the user scheduled, so a multi-image post is refused
+  // before anything is sent.
+  const mediaCount = Array.isArray(post.media_urls) ? post.media_urls.length : 0;
+  if (mediaCount > 1) {
+    return {
+      success: false,
+      error: {
+        code: 'PINTEREST_MULTI_IMAGE_UNSUPPORTED',
+        message: `Pinterest pins support one image; this post has ${mediaCount}. Remove the extra images or publish them as separate pins.`,
+        retryable: false,
+        delivery: 'not_sent',
+      },
+    };
+  }
+
   try {
     // Format content for Pinterest
-    const formattedContent = formatContentForPlatform('pinterest', post.content, {
+    const formattedContent = formatContentForPlatform(post.content, 'pinterest', {
       hashtags: post.hashtags || [],
     });
 
@@ -135,9 +152,9 @@ export async function publishToPinterest(
     const boardName = String(pSettings.board_name || '').trim() || 'Marketing';
     const pinTitle = (post.title || formattedContent.text).substring(0, 100);
     const pinDescription = formattedContent.text;
-    // Real destination link from the campaign settings; the old media_urls[1]
-    // fallback was fragile (that slot is rarely a link).
-    const destinationLink = String(pSettings.link || '').trim() || post.media_urls[1] || '';
+    // Real destination link from the campaign settings only. A media URL is never
+    // a destination link (the old media_urls[1] fallback pinned images to images).
+    const destinationLink = String(pSettings.link || '').trim();
 
     // Get or create board
     const boardId = await getOrCreateBoard(boardName, 'Pins from Virality Platform', token);
@@ -153,7 +170,7 @@ export async function publishToPinterest(
         },
         title: pinTitle,
         description: pinDescription,
-        link: destinationLink,
+        ...(destinationLink ? { link: destinationLink } : {}),
       },
       {
         headers: {

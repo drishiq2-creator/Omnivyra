@@ -225,7 +225,7 @@ export async function publishToTikTok(
 
   try {
     // Format content for TikTok
-    const formattedContent = formatContentForPlatform('tiktok', post.content, {
+    const formattedContent = formatContentForPlatform(post.content, 'tiktok', {
       hashtags: post.hashtags || [],
     });
 

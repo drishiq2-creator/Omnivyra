@@ -8,8 +8,14 @@
  * - Like / DM / follow / share have no YouTube Data API endpoint; they stay
  *   refused before any request.
  *
- * MOCKED: `fetch` is replaced; nothing reaches Google; no credential is used.
+ * MOCKED: `fetch` is replaced; nothing reaches Google; no credential is used. Since 5b-pre every reply is metered
+ * first (meterYouTubeReplyWrite, pinned in youtubeNativeMeter*.test.ts): the shared Redis client is an admitting stub,
+ * and each action carries the organization it is metered under.
  */
+
+jest.mock('../../queue/bullmqClient', () => ({
+  getSharedRedisClient: () => ({ eval: async () => 1, set: async () => 'OK' }),
+}));
 
 import { executeAction, youTubeReplyParentId } from '../../services/platformConnectors/youtubeConnector';
 
@@ -30,6 +36,8 @@ const action = (over: Record<string, unknown> = {}) => ({
   action_type: 'reply',
   target_id: 'UgxTOP',
   suggested_text: 'Thanks for watching!',
+  tenant_id: 'org-1',
+  organization_id: 'org-1',
   ...over,
 }) as any;
 

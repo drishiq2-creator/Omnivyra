@@ -157,7 +157,17 @@ describe('engagement polling (processEngagementPollingJob -> ingestComments)', (
     expect(tokenStore.getToken).toHaveBeenCalledWith('acc-9');
     expect(r.failures_count).toBe(1);
     expect(ledger.readTpigRows).not.toHaveBeenCalled();
-    // off mode: the company is not even resolved (no extra read) and the central gate is not consulted
+    // off mode: the central gate is not consulted, and the TPIG gate resolves no company. PL-265 (YT-01): a YouTube
+    // comment read is metered under the account's company, so ingestComments resolves it exactly ONCE for the meter
+    // (YouTube only; any other platform resolves nothing in off mode - see the control below).
+    expect(orgResolver.resolvePublishingOrganization).toHaveBeenCalledTimes(1);
+    expect(orgResolver.resolvePublishingOrganization).toHaveBeenCalledWith({ socialAccountId: 'acc-9' });
+    expect(assertSpy).not.toHaveBeenCalled();
+  });
+  it('mode unset, a NON-YouTube post: the company is not resolved at all (no extra read; PL-265 is YouTube only)', async () => {
+    queries.getScheduledPost.mockResolvedValue({ id: 'sp-9', platform: 'linkedin', platform_post_id: 'li-1', social_account_id: 'acc-9' });
+    await processEngagementPollingJob();
+    expect(tokenStore.getToken).toHaveBeenCalledWith('acc-9');
     expect(orgResolver.resolvePublishingOrganization).not.toHaveBeenCalled();
     expect(assertSpy).not.toHaveBeenCalled();
   });

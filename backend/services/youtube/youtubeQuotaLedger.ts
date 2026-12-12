@@ -138,6 +138,27 @@ const COSTS_BY_RESOURCE: Record<string, Partial<Record<'GET' | 'POST' | 'PUT' | 
   watermarks: { POST: 50 },
 };
 
+/** The reads the native-post YouTube source makes (backend/services/platformAdapters/youtubeAdapter.ts YouTubeRead). */
+export type YouTubeNativeReadResource = 'channels' | 'playlistItems' | 'commentThreads' | 'comments';
+const NATIVE_READ_RESOURCES: ReadonlySet<string> = new Set<YouTubeNativeReadResource>(['channels', 'playlistItems', 'commentThreads', 'comments']);
+
+/**
+ * Units one GET page of a native-post read costs, from the SAME table youtubeUnitsFor prices a URL with, so a caller
+ * (the 5b-pre meteredYouTubeRead decorator) can price a read without holding its own YouTube Data API URL literal.
+ * Only the four native read resources are priced: anything else THROWS (YOUTUBE_READ_RESOURCE_UNKNOWN), never 0 and
+ * never a guess - a read that cannot be priced must not be sent.
+ */
+export function youtubeReadUnitsFor(resource: YouTubeNativeReadResource): number {
+  if (typeof resource !== 'string' || !NATIVE_READ_RESOURCES.has(resource)) {
+    throw new Error(`YOUTUBE_READ_RESOURCE_UNKNOWN: ${String(resource).slice(0, 40)} is not a native read resource`);
+  }
+  const cost = COSTS_BY_RESOURCE[resource.toLowerCase()]?.GET;
+  if (typeof cost !== 'number' || !Number.isFinite(cost) || cost <= 0) {
+    throw new Error(`YOUTUBE_READ_RESOURCE_UNKNOWN: no GET cost for ${resource}`);
+  }
+  return cost;
+}
+
 export function youtubeUnitsFor(rawUrl: string, method = 'GET'): number {
   let u: URL;
   try { u = new URL(rawUrl); } catch { return YOUTUBE_UNIT_COSTS.unknown; }

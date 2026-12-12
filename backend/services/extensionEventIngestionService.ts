@@ -1,4 +1,4 @@
-import { resolveAuthor, resolveSource, resolveThread, insertMessage } from './engagementNormalizationService';
+import { resolveAuthor, resolveSource, resolveThread, mergeMessage } from './engagementNormalizationService';
 import { ownedDbTable } from '../db/writeOwner';
 import { computeVisitorUnderstandingShadow, observeVisitorShadow } from './visitorIntelligence';
 
@@ -204,44 +204,46 @@ export async function ingestExtensionEvent(input: ExtensionEventInput) {
       page_url: input.data.page_url ?? null,
       raw_context: input.data.raw_context ?? null,
     },
-    like_count: 0,
-    reply_count: 0,
+    // NP-3 (NB3): the extension event carries no counts; none are sent (a literal 0 erased a count the API knew).
     platform_created_at: platformCreatedAt,
     post_comment_id: null,
   } as const;
 
-  let messageId = await insertMessage({
+  let merged = await mergeMessage({
     ...baseInsertInput,
     message_type: messageType,
   });
 
-  if (!messageId && isDmEvent) {
-    messageId = await insertMessage({
+  if (!merged && isDmEvent) {
+    merged = await mergeMessage({
       ...baseInsertInput,
       message_type: 'comment',
     });
   }
 
-  if (!messageId) {
+  if (!merged) {
     throw new Error('Unable to insert extension event message');
   }
+  const messageId = merged.id;
+  // NP-3 (ENG-004): the message may already live under another thread of this tenant; unread and the answer use ITS thread.
+  const messageThreadId = merged.thread_id;
 
   if (isInboundForQueue(input, messageType)) {
     const now = new Date().toISOString();
-    const { data: existingThread, error: existingThreadError } = await resolveThreadRow(threadId);
+    const { data: existingThread, error: existingThreadError } = await resolveThreadRow(messageThreadId);
     if (!existingThreadError) {
       const currentUnread =
         typeof existingThread?.unread_count === 'number' && Number.isFinite(existingThread.unread_count)
           ? existingThread.unread_count
           : 0;
 
-      await updateThreadUnread(threadId, currentUnread + 1, now);
+      await updateThreadUnread(messageThreadId, currentUnread + 1, now);
     }
   }
 
   return {
     success: true,
-    thread_id: threadId,
+    thread_id: messageThreadId,
     message_id: messageId,
     message_type: messageType,
   };

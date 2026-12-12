@@ -12,133 +12,76 @@
  * NOW: a non-WhatsApp row that the write left at the default 'inbound' is normalised to 'incoming'. A row someone
  * already marked 'outgoing' (mark-self, backfill-self-signals) is never touched by a re-sync.
  *
- * The table is an in-memory fake that emulates the column default and upsert's merge-on-conflict.
+ * NP-3 (2026-12-10, migration 20270316000120): the normalisation MOVED INTO THE WRITE. insertMessage is now one call of
+ * public.merge_engagement_message, whose single INSERT .. ON CONFLICT statement gives a NEW social row 'incoming'
+ * (WhatsApp 'inbound'), never downgrades 'outgoing' / 'outbound', and normalises a legacy 'inbound' row on re-sync.
+ * Those column rules run in SQL and are pinned against real PostgreSQL in
+ * backend/tests/realschema/np3_merge_engagement_message.test.ts ('E-10 inside the statement', 'outgoing / company is
+ * never downgraded'). The G N-1 race (mark-self committing between the upsert and the follow-up UPDATE) no longer
+ * exists: there is no second write. This suite pins the TypeScript side of that contract.
  */
 type Row = Record<string, any>;
-const db: {
-  engagement_messages: Row[];
-  writes: Array<{ op: string; table: string; payload: unknown }>;
-  /** G N-1: runs right after an upsert has answered (a concurrent writer acting inside the race window). */
-  afterUpsert: (() => void) | null;
-} = { engagement_messages: [], writes: [], afterUpsert: null };
-let nextId = 1;
+const rpc: Array<{ fn: string; args: any }> = [];
+const tableWrites: Array<{ table: string; op: string }> = [];
 
 function table(name: string) {
-  const filters: Array<[string, unknown]> = [];
-  let op: 'select' | 'upsert' | 'update' = 'select';
-  let payload: Row | null = null;
-  let conflictKeys: string[] = [];
-  const matches = (r: Row) => filters.every(([k, v]) => r[k] === v);
-  const run = (): { data: any; error: null } => {
-    if (name !== 'engagement_messages') return { data: null, error: null };
-    if (op === 'upsert' && payload) {
-      db.writes.push({ op, table: name, payload: { ...payload } });
-      const existing = db.engagement_messages.find((r) => conflictKeys.every((k) => r[k] === payload![k]));
-      let answer: Row;
-      if (existing) { Object.assign(existing, payload); answer = { ...existing }; } else {
-        const row: Row = { id: `m-${nextId++}`, direction: 'inbound', status: 'sent', ...payload }; // column defaults
-        db.engagement_messages.push(row);
-        answer = { ...row };
-      }
-      if (db.afterUpsert) db.afterUpsert();
-      return { data: answer, error: null };
-    }
-    if (op === 'update' && payload) {
-      db.writes.push({ op, table: name, payload: { ...payload } });
-      const hit = db.engagement_messages.filter(matches);
-      for (const r of hit) Object.assign(r, payload);
-      return { data: hit.map((r) => ({ ...r })), error: null };
-    }
-    const hit = db.engagement_messages.filter(matches);
-    return { data: hit[0] ? { ...hit[0] } : null, error: null };
-  };
-  const b: any = {
-    upsert: (row: Row, opts?: { onConflict?: string }) => { op = 'upsert'; payload = row; conflictKeys = String(opts?.onConflict ?? '').split(',').filter(Boolean); return b; },
-    update: (patch: Row) => { op = 'update'; payload = patch; return b; },
-    select: () => b,
-    eq: (k: string, v: unknown) => { filters.push([k, v]); return b; },
-    single: async () => run(),
-    maybeSingle: async () => run(),
-    then: (res: any, rej: any) => Promise.resolve(run()).then(res, rej),
-  };
+  const b: any = {};
+  for (const m of ['select', 'eq', 'is', 'in']) b[m] = () => b;
+  for (const op of ['insert', 'update', 'upsert', 'delete']) b[op] = () => { tableWrites.push({ table: name, op }); return b; };
+  b.single = async () => ({ data: null, error: null });
+  b.maybeSingle = async () => ({ data: null, error: null });
+  b.then = (res: any, rej: any) => Promise.resolve({ data: null, error: null }).then(res, rej);
   return b;
 }
 
-jest.mock('../../db/writeOwner', () => ({ ownedDbTable: (n: string) => table(n) }));
+jest.mock('../../db/writeOwner', () => ({
+  ownedDbTable: (n: string) => table(n),
+  ownedDbRpc: async (fn: string, args: any) => { rpc.push({ fn, args }); return { data: [{ id: 'm-1', thread_id: args.p.thread_id }], error: null }; },
+}));
 jest.mock('../../db/supabaseClient', () => ({ supabase: { from: (n: string) => table(n) } }));
 jest.mock('../../middleware/queueBackpressure', () => ({ safeEnqueue: jest.fn(async () => undefined) }));
 jest.mock('../../queue/bullmqClient', () => ({ getConversationMemoryRebuildQueue: jest.fn(() => ({})) }));
 jest.mock('../../services/systemHealthMetricsService', () => ({ recordMetric: jest.fn(async () => undefined) }));
+jest.mock('../../services/responsePerformanceService', () => ({ incrementReplyFollowup: jest.fn(async () => undefined) }));
 
+import * as fs from 'fs';
+import * as path from 'path';
 import { insertMessage } from '../../services/engagementNormalizationService';
 
 const base = {
   thread_id: 't-1', source_id: 's-1', author_id: 'a-1', platform: 'linkedin', platform_message_id: 'urn:li:comment:1',
   message_type: 'comment' as const, content: 'Great post',
 };
+const flush = async () => { for (let i = 0; i < 10; i++) await new Promise((r) => setImmediate(r)); };
+const REPO = path.resolve(__dirname, '../../..');
 
-beforeEach(() => { db.engagement_messages = []; db.writes = []; db.afterUpsert = null; nextId = 1; });
+beforeEach(() => { rpc.length = 0; tableWrites.length = 0; });
 
-describe('E-10: insertMessage never leaves a social row at the non-canonical default direction', () => {
-  it('a NEW LinkedIn message is stored as incoming (not the column default inbound)', async () => {
-    const id = await insertMessage(base);
-    expect(id).toBe('m-1');
-    expect(db.engagement_messages).toHaveLength(1);
-    expect(db.engagement_messages[0].direction).toBe('incoming');
+describe('E-10 (NP-3): direction is decided inside the one merge statement', () => {
+  it('a write with no decided direction states none, so the merge applies the E-10 rule', async () => {
+    expect(await insertMessage(base)).toBe('m-1');
+    expect(rpc).toHaveLength(1);
+    expect(rpc[0].fn).toBe('merge_engagement_message');
+    expect('direction' in rpc[0].args.p).toBe(false);
   });
 
-  it('CONTROL (scenario exists): the write itself states no direction, so the default inbound is what the insert produced', async () => {
+  it('CONTROL: a direction decided from evidence (X DM sender) is passed through as given', async () => {
+    await insertMessage({ ...base, direction: 'outgoing' });
+    expect(rpc[0].args.p.direction).toBe('outgoing');
+  });
+
+  it('G N-1 is gone by construction: no write to engagement_messages besides the merge, no follow-up UPDATE', async () => {
     await insertMessage(base);
-    const upsert = db.writes.find((w) => w.op === 'upsert');
-    expect(upsert).toBeDefined();
-    expect((upsert!.payload as Row).direction).toBeUndefined();
+    await flush();
+    expect(tableWrites.filter((w) => w.table === 'engagement_messages')).toEqual([]);
   });
 
-  it('CONTROL: a re-sync of a row already marked outgoing (mark-self) leaves it outgoing', async () => {
-    db.engagement_messages.push({ id: 'm-own', thread_id: 't-1', platform: 'linkedin', platform_message_id: 'urn:li:comment:1', direction: 'outgoing' });
-    const id = await insertMessage(base);
-    expect(id).toBe('m-own');
-    expect(db.engagement_messages[0].direction).toBe('outgoing');
-    expect(db.writes.filter((w) => w.op === 'update')).toHaveLength(0);
-  });
-
-  it('a re-sync of a legacy row stored at inbound normalises it to incoming', async () => {
-    db.engagement_messages.push({ id: 'm-old', thread_id: 't-1', platform: 'linkedin', platform_message_id: 'urn:li:comment:1', direction: 'inbound' });
-    await insertMessage(base);
-    expect(db.engagement_messages[0].direction).toBe('incoming');
-  });
-
-  it('CONTROL: WhatsApp keeps its own inbound/outbound vocabulary', async () => {
-    await insertMessage({ ...base, platform: 'whatsapp', platform_message_id: 'wamid.1' });
-    expect(db.engagement_messages[0].direction).toBe('inbound');
-  });
-
-  describe('G N-1: race - mark-self sets the row outgoing between the upsert and the normalising update', () => {
-    const markSelfInsideWindow = () => {
-      db.afterUpsert = () => {
-        const r = db.engagement_messages.find((x) => x.id === 'm-1');
-        if (r) r.direction = 'outgoing'; // mark-self / backfill-self-signals, committed after the upsert answered
-      };
-    };
-
-    it('scenario exists: the upsert answered inbound and the normalising update WAS issued after mark-self', async () => {
-      markSelfInsideWindow();
-      await insertMessage(base);
-      const ops = db.writes.map((w) => w.op);
-      expect(ops).toEqual(['upsert', 'update']);             // the update ran inside the window
-      expect(db.writes[1].payload).toEqual({ direction: 'incoming' });
-    });
-
-    it('the row STAYS outgoing (the update is conditional on direction = inbound)', async () => {
-      markSelfInsideWindow();
-      const id = await insertMessage(base);
-      expect(id).toBe('m-1');
-      expect(db.engagement_messages[0].direction).toBe('outgoing');
-    });
-
-    it('CONTROL: without the concurrent mark-self the same row is normalised to incoming', async () => {
-      await insertMessage(base);
-      expect(db.engagement_messages[0].direction).toBe('incoming');
-    });
+  it('the SQL rule is pinned on real PostgreSQL (the realschema suite exists and names the cases)', () => {
+    const rs = fs.readFileSync(path.join(REPO, 'backend/tests/realschema/np3_merge_engagement_message.test.ts'), 'utf8');
+    expect(rs).toContain('E-10 inside the statement');
+    expect(rs).toContain('outgoing / company is never downgraded');
+    const sql = fs.readFileSync(path.join(REPO, 'supabase/migrations/20270316000120_merge_engagement_message.sql'), 'utf8');
+    expect(sql).toMatch(/WHEN m\.direction IN \('outgoing', 'outbound'\) THEN m\.direction/);
+    expect(sql).toMatch(/WHEN m\.direction = 'inbound' AND m\.platform <> 'whatsapp' THEN 'incoming'/);
   });
 });

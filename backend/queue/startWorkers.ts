@@ -27,7 +27,7 @@ import {
 import { createCreatorRenderWorker } from '../services/creatorRenderDurableQueue';
 import { processCreatorRenderJob } from '../services/creatorRenderWorkerProcessor';
 import { processPublishJob } from './jobProcessors/publishProcessor';
-import { processEngagementPollingJob } from './jobProcessors/engagementPollingProcessor';
+import { processEngagementPollingQueueJob } from './jobProcessors/engagementWebhookIngestProcessor';
 import { processBoltJob } from './jobProcessors/boltProcessor';
 import {
   BOLT_STALLED_INTERVAL_MS,
@@ -341,8 +341,8 @@ export async function startWorkers(): Promise<void> {
 
   engagementWorker = getWorker(
     'engagement-polling',
-    async () => {
-      await processEngagementPollingJob();
+    async (job) => {
+      await processEngagementPollingQueueJob(job);
     }
   );
   engineWorker = getWorker('engine-jobs', async (job) => {

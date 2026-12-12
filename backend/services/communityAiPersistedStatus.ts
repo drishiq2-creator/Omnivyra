@@ -97,6 +97,9 @@ export function presentCommunityActionStatus(row: { status?: unknown; skip_reaso
  *                              (communityAiActionExecutorRuntime.runExecution);
  *                              manual execute route outcome presentation
  *                              (pages/api/community-ai/actions/execute.ts);
+ *                              like outcome presentation (classifyLikeExecution:
+ *                              pages/api/engagement/like.ts and
+ *                              pages/api/engagement/message/bulk-like.ts);
  *   classifyPersistedCertainty - RPA retry gate (rpaWorkerService
  *                              .checkRpaRetryAuthorised); bulk prior-send guard
  *                              (bulkEngagementPriorSendGuard); actions list

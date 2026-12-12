@@ -34,6 +34,7 @@ type EmbedClass =
 /** file::embed -> class + reason. Keys are exactly what scanEmbeds reports. */
 const ALLOWLIST: Record<string, { cls: EmbedClass; why: string; since?: string }> = {
   'backend/queue/jobProcessors/engagementPollingProcessor.ts::social_accounts': { cls: 'TENANT_CHECK', why: 'fetches social_accounts.company_id to key each post to its org; each org runs in its own tenant job' },
+  'backend/queue/jobProcessors/engagementWebhookIngestProcessor.ts::social_accounts': { cls: 'TENANT_CHECK', why: 'webhook-triggered ingest: fetches social_accounts.company_id to key each named post to its org; each post runs in its own tenant job (same rule as the batch poll)' },
   'backend/services/communityAiForecastInsightsService.ts::scheduled_posts': { cls: 'TENANT_CHECK', why: '!inner chain filtered on the post\'s account company (0ca211d1f)' },
   'backend/services/communityAiForecastInsightsService.ts::social_accounts': { cls: 'TENANT_CHECK', why: '!inner, filtered on the authorized company' },
   'backend/services/companyIntelligenceAggregator.ts::intelligence_signals': { cls: 'TRACKED_LATENT', why: 'company-stamped signals can reach other companies only via activateCompanyIntelligence.ts distribution; e9 ruling: fix distributeSignalsToCompanies + gate the script (pre-launch, 55)' },

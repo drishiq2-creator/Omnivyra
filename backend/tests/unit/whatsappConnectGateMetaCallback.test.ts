@@ -9,6 +9,12 @@
 export {};
 import { seed, invoke, USER_A } from '../helpers/routeAuthHarness';
 
+// Native base gates 12-10: the long-lived Meta exchange now defaults to safeFetch (same GET as before).
+// Route safeFetch to this suite's global fetch stub so one stub answers every Graph call, and no real request is made.
+jest.mock('../../../lib/security/safeFetch', () => ({
+  ...jest.requireActual('../../../lib/security/safeFetch'),
+  safeFetch: (url: string, init?: RequestInit) => (global as any).fetch(url, init),
+}));
 jest.mock('@/config', () => ({ config: { DEV_USER_ID: '', NODE_ENV: 'production', OAUTH_STATE_HMAC_KEY: 'wa-gate-test-hmac-key' } }));
 jest.mock('../../db/supabaseClient', () => require('../helpers/routeAuthHarness').supabaseModule());
 jest.mock('../../db/writeOwner', () => require('../helpers/routeAuthHarness').writeOwnerModule());

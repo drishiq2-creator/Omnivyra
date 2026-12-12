@@ -37,7 +37,7 @@ import { toPersistedCommunityActionStatus, presentCommunityActionStatus, LOST_RE
 import { checkCommunityActionContactGovernance, contactGateAuditPayload } from './communityAiContactGovernanceGate';
 import { checkOutreachSafeguard, outreachRefusalExecutionResult } from './outreachSafeguard/outreachSafeguard';
 
-import { type CommunityAiAction, type ExecutionMode, type ResultStatus, type ExecutionResult, type MetricEventType, deriveAutoIdempotencyKey, recordExecutionMetric, TERMINAL_ROW_STATUSES, validateAction, requiresApproval, loadHistoryMetrics, resolveExecutionMode, recordManualSimulation, runApiExecution, runRpaExecution, prepareBrowserDispatch, buildDmCommandChain } from './communityAiActionExecutorContracts';
+import { type CommunityAiAction, type ExecutionMode, type ResultStatus, type ExecutionResult, type MetricEventType, deriveAutoIdempotencyKey, recordExecutionMetric, TERMINAL_ROW_STATUSES, validateAction, requiresApproval, loadHistoryMetrics, resolveExecutionMode, recordManualSimulation, runApiExecution, runRpaExecution, prepareBrowserDispatch, buildDmCommandChain, CredentialsUnavailableError, isDmActionType } from './communityAiActionExecutorContracts';
 
 export async function advanceCommandChain(input: {
   actionId: string;
@@ -335,16 +335,26 @@ export async function persistExecutionResult(input: {
  *    refusals of that gate, surfaces it: terminal 'failed' <CODE>_EXHAUSTED, sent:false (user-retryable), notified.
  * Decisions stay terminal: quota_exceeded, CONTACT_SUPPRESSED, CONTACT_IDENTITY_UNRESOLVED.
  */
-export type PreSendGate = 'entitlement' | 'contact_governance';
+export type PreSendGate = 'entitlement' | 'contact_governance' | 'credentials';
 const PRE_SEND_GATE_CODE: Record<PreSendGate, string> = {
   entitlement: 'ENTITLEMENT_UNAVAILABLE',
   contact_governance: 'CONTACT_GOVERNANCE_UNAVAILABLE',
+  // G pass (a) round 3 B-2: the platform token could not be checked (token store / OAuth config unreadable).
+  credentials: 'CREDENTIALS_UNAVAILABLE',
 };
 const PRE_SEND_GATE_TEXT: Record<PreSendGate, string> = {
   entitlement: 'the plan allowance could not be confirmed',
   contact_governance: 'the contact-suppression check could not be completed',
+  credentials: 'the platform connection could not be checked',
 };
 export const PRE_SEND_UNAVAILABLE_MAX_ATTEMPTS = ENTITLEMENT_UNAVAILABLE_MAX_ATTEMPTS;
+
+/** Round 4 SAFETY: an X (Twitter) direct message: only the API connector's consent gate may send it. */
+function isXDirectMessage(action: CommunityAiAction): boolean {
+  // Round 5 item 1: the canonical platform normalisation (covers every X alias, e.g. 'tw', 'x', 'twitter').
+  // Round 6 NB-8: the shared DM_ACTION_TYPES list (the same one buildDmCommandChain uses).
+  return normalizePlatform(action.platform) === 'twitter' && isDmActionType(action.action_type);
+}
 
 /** Thrown before the send boundary for a caller with a pre-send path; carries the gate's code. */
 export class PreSendUnavailableError extends Error {
@@ -575,7 +585,7 @@ export const executeAction = async (
   // after PRE_SEND_UNAVAILABLE_MAX_ATTEMPTS consecutive refusals it is surfaced (terminal 'failed', user-retryable,
   // notified) instead of retried silently.
   const preSendGate = (runResult.response as { pre_send_unavailable?: PreSendGate } | undefined)?.pre_send_unavailable;
-  if (options?.persist && (preSendGate === 'entitlement' || preSendGate === 'contact_governance')) {
+  if (options?.persist && (preSendGate === 'entitlement' || preSendGate === 'contact_governance' || preSendGate === 'credentials')) {
     return recordPreSendUnavailableAttempt(preSendGate, action, runResult, correlationId, options?.lease_guard);
   }
   // Echo automation-entry metadata back on the result. These are pure
@@ -790,7 +800,17 @@ const runExecution = async (
       'The contact-suppression check could not be completed, so nothing was sent. Please try again shortly.');
   }
 
-  const executionMode = await resolveExecutionMode(action);
+  let executionMode: ExecutionMode;
+  try {
+    executionMode = await resolveExecutionMode(action);
+  } catch (err) {
+    // Round 3 B-2: the mode probe could not read the token: defer (never a silent browser fallback).
+    if (err instanceof CredentialsUnavailableError) {
+      // Round 5 item 4: the gate's reason is the REAL cause (error name).
+      return preSendUnavailable('credentials', action, options, err.causeName, err.message);
+    }
+    throw err;
+  }
 
   let playbook: Awaited<ReturnType<typeof getPlaybookById>> | null = null;
   if (action.playbook_id) {
@@ -838,6 +858,20 @@ const runExecution = async (
     // own browser. The community-ai execute route refuses a client-requested
     // rpa/browser mode without a permitting playbook before it gets here.
     return { ok: false, status: 'failed', error: 'PLAYBOOK_REQUIRED' };
+  }
+
+  // G pass (a) round 4 SAFETY (round 5 item 3 / round 6 NB-3: BEFORE the outreach safeguard, which RESERVES the send for the recipient, and before the entitlement reservation: a refusal here leaves no claim and no recipient block): an X direct message goes ONLY through the API connector, whose consent gate
+  // (xDmSendGate: an existing conversation the other person started, dm.write on the token-owning account) is the only
+  // place consent is checked. A browser / RPA / manual route would bypass it, so it is refused here, before the send
+  // boundary (nothing dispatched).
+  if (isXDirectMessage(action) && executionMode !== 'api') {
+    return {
+      ok: false,
+      status: 'failed',
+      error: 'X_DM_API_ONLY',
+      response: { fallback_refused: 'X_DM_CONSENT_GATE', reason: 'X direct messages are sent only through the API consent gate' },
+      execution_mode: executionMode,
+    } as ExecutionResult;
   }
 
   // OUTREACH SAFEGUARD (Agent D, 2026-11-29): one per-recipient duplicate / frequency decision for an outgoing DM,
@@ -918,6 +952,13 @@ const runExecution = async (
     case 'api':
     default:
       result = await runApiExecution(action);
+      if (!result.ok && (result.response as { pre_send_unavailable?: unknown } | undefined)?.pre_send_unavailable === 'credentials') {
+        // Round 3 B-2: the token could not be read; NOTHING was called (getToken precedes the connector). Not a send:
+        // the boundary is lowered again, and this is the pre-send 'credentials' gate - never a browser fallback.
+        if (options?.send_boundary) options.send_boundary.reached = false;
+        const cause = (result.response as { pre_send_cause?: unknown } | undefined)?.pre_send_cause;
+        return preSendUnavailable('credentials', action, options, typeof cause === 'string' ? cause : null, String((result.error as { message?: unknown })?.message ?? 'credentials unavailable'));
+      }
       if (!result.ok && !mayAutoResend(classifyResultCertainty(result))) {
         // R1 (owner 11-28): the API attempt's outcome is unknown (timeout or
         // throw after the provider call started). A browser fallback would be a
@@ -925,6 +966,14 @@ const runExecution = async (
         result = {
           ...result,
           response: { ...(result.response || {}), fallback_refused: 'API_OUTCOME_UNKNOWN' },
+        };
+      } else if (!result.ok && isXDirectMessage(action)) {
+        // Round 4 SAFETY: a refused X DM (closed conversation, scope not granted, consent check unavailable, token
+        // account not eligible) or any other failed X DM is NEVER retried through the browser: that would bypass
+        // the consent gate.
+        result = {
+          ...result,
+          response: { ...(result.response || {}), fallback_refused: 'X_DM_CONSENT_GATE' },
         };
       } else if (!result.ok && !browserFallbackAllowed) {
         result = {

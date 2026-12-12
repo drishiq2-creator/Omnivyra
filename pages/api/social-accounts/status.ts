@@ -130,10 +130,13 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   // Load which platforms have OAuth credentials configured (enabled OR just has credentials)
   // We use credentials_exist as "configured" so company admins can see all platforms the
   // super admin has set up credentials for, regardless of the enabled toggle.
-  const { data: configs } = await supabase
+  const { data: configs, error: configsError } = await supabase
     .from('platform_oauth_configs')
     .select('platform, enabled, oauth_client_id_encrypted')
     .not('oauth_client_id_encrypted', 'is', null);
+  // G pass (a) round 2 NB-2: a failed config read is "could not be read", never "not configured".
+  const configUnreadable = new Set<string>();
+  const allConfigsUnreadable = !!configsError;
 
   const configuredSet = new Set((configs || []).map((r: any) => r.platform));
   if (configuredSet.has('facebook') || configuredSet.has('meta')) {
@@ -176,7 +179,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       .filter((p) => p.category === 'social' && !configuredSet.has(p.key))
       .map(async (p) => {
         const credentialKey = p.key === 'threads' ? 'instagram' : p.key;
-        const creds = await getOAuthCredentialsForPlatform(credentialKey).catch(() => null);
+        const creds = await getOAuthCredentialsForPlatform(credentialKey).catch(() => { configUnreadable.add(p.key); return null; });
         if (creds?.client_id && creds?.client_secret) configuredSet.add(p.key);
       })
   );
@@ -209,6 +212,9 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       auth_path: p.authPath,
       category: p.category,
       oauth_configured: configuredSet.has(p.key),
+      // NB-2: true when "not configured" could not be established (the config read failed). The UI says
+      // "could not be read" instead of "setup required" / "not available".
+      oauth_config_unreadable: !configuredSet.has(p.key) && (allConfigsUnreadable || configUnreadable.has(p.key)),
       available: p.key === 'threads' ? true : configuredSet.has(p.key),
       connected,
       connection_status: connected ? 'connected' : inactiveAcc ? 'disconnected' : 'not_connected',

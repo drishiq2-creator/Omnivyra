@@ -20,6 +20,8 @@ jest.mock('../../services/engagementNormalizationService', () => ({
   resolveThread: jest.fn(async () => 'thr-1'),
   resolveAuthor: jest.fn(async () => 'auth-1'),
   insertMessage: jest.fn(async () => 'msg-1'),
+  // NP-3: the extension writes through mergeMessage (it uses the RETURNED thread downstream).
+  mergeMessage: jest.fn(async () => ({ id: 'msg-1', thread_id: 'thr-1' })),
 }));
 
 jest.mock('../../db/writeOwner', () => ({

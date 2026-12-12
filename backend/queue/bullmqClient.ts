@@ -830,8 +830,8 @@ export function getEngagementPollingWorker(): Worker {
   const worker = new Worker(
     'engagement-polling',
     async (job) => runWithJobTraceContext(job, async () => {
-      const { processEngagementPollingJob } = await import('./jobProcessors/engagementPollingProcessor');
-      await processEngagementPollingJob();
+      const { processEngagementPollingQueueJob } = await import('./jobProcessors/engagementWebhookIngestProcessor');
+      await processEngagementPollingQueueJob(job);
     }),
     {
       connection: getRedisConnection(),
