@@ -39,7 +39,7 @@ TPIG_ACCEPTANCE_ENABLED stays OFF and the pricing hold stands. No migration, fla
     - an unknown grant, or another company's, returns 404 `GRANT_NOT_FOUND`;
     - a raw `memberId` in the body is 400 `ACCOUNT_KEY_REQUIRED`;
     - if the grant cannot be read, the answer is 503 `STORE_UNREADABLE`.
-  - Keys are built from the canonical member id, so a stored `urn:li:fsd_profile:<id>` and `<id>` are the same account. The database functions still receive the id exactly as stored.
+  - Keys are built from the canonical member id, so a stored `urn:li:fsd_profile:<id>` and `<id>` would be the same account. The grant create and grant revoke RPCs receive the id exactly as stored. The seat and allocation POSTs re-canonicalise it, as before. In practice stored ids are already canonical: the `^ACoAA` CHECK on the owner table enforces it, so the non-canonical case cannot occur under the schema and this is defence in depth.
   - Allocation POST checks both `dailyAllocation` and `suspended` before any write.
 - **Unchanged:** the Super Admin seat-evidence surface keeps member ids.
 

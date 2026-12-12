@@ -623,4 +623,15 @@ describe('G F9: a TRUNCATED owned-accounts read is unreadable (503), never "not 
     expect([r.statusCode, r.body]).toEqual([503, { error: 'STORE_UNREADABLE' }]);
     expect(rpcCalls).toEqual([]);
   });
+  it('BOUNDARY: exactly OWNED_LOOKUP_LIMIT rows is a complete list -> the key maps (200), never 503', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { OWNED_LOOKUP_LIMIT } = require('../../apiHandlers/salesNav/accountAccessAdmin');
+    const rows = [{ member_id: M }, ...Array.from({ length: OWNED_LOOKUP_LIMIT - 1 }, (_x, i) => ({ member_id: `ACoAAAbulk${String(i).padStart(10, '0')}` }))];
+    expect(rows).toHaveLength(OWNED_LOOKUP_LIMIT);
+    tableOverride = (name) => (name === 'salesnav_member_owner'
+      ? { select: () => ({ eq: () => ({ order: () => ({ limit: async (n: number) => ({ data: rows.slice(0, n), error: null, status: 200 }) }) }) }) }
+      : undefined);
+    const r = await call(accountAccessGrantsHandler, A, 'POST', { accountKey: KM, granteeUserId: EMP });
+    expect([r.statusCode, r.body]).toEqual([200, { outcome: 'created' }]);
+  });
 });

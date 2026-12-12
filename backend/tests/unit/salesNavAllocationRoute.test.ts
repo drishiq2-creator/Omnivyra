@@ -247,6 +247,12 @@ describe('G review Q2: the LinkedIn member id never reaches a Company Admin', ()
     expect(ok._status).toBe(200);
     expect(acct(e.db)).toMatchObject({ daily_allocation: 25, suspended: true });
   });
+  it('G F4 mirror: an invalid dailyAllocation beside a valid "suspended" -> 400 OUT_OF_BOUNDS and NOTHING written', async () => {
+    const e = await env({ [ORG]: 'COMPANY_ADMIN' });
+    const r = await postRaw(e.deps, { accountKey: KEY1(), dailyAllocation: -5, suspended: true }, { companyId: ORG });
+    expect([r._status, r._json]).toEqual([400, { error: 'OUT_OF_BOUNDS' }]);
+    expect(acct(e.db)).toBeUndefined();
+  });
   it('G F8: a non-canonical STORED id is keyed by its canonical id on GET (the key POST maps)', async () => {
     const e = await env({ [ORG]: 'COMPANY_ADMIN' });
     const RAW = 'ACoAAAallocTest00042';
