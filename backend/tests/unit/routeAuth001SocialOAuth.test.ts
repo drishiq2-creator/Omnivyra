@@ -346,6 +346,31 @@ describe('/api/social/comments', () => {
     expect(r.body).toMatchObject({ success: false, code: 'INTEGRATION_STATE_UNREADABLE', retryable: true });
   });
 
+  it('PL-265: a YouTube quota refusal is never 200 or a provider 502: quota -> 429, quota_unknown -> 503, both retryable', async () => {
+    mockIngestComments.mockImplementationOnce(async () => ({ success: false, ingested: 0, error: 'YOUTUBE_QUOTA_REFUSED:quota: 1 unit(s) of read not admitted', failure: 'quota' }) as any);
+    const a = await invoke(handler, { method: 'POST', as: 'A', body: { action: 'fetch', scheduled_post_id: 'sp-a' } });
+    expect(a.status).toBe(429);
+    expect(a.body).toMatchObject({ success: false, code: 'YOUTUBE_QUOTA_REFUSED', retryable: true });
+    expect(JSON.stringify(a.body)).not.toContain('unit(s)');
+    mockIngestComments.mockImplementationOnce(async () => ({ success: false, ingested: 0, error: 'YOUTUBE_QUOTA_REFUSED:quota_unknown', failure: 'quota_unknown' }) as any);
+    const b = await invoke(handler, { method: 'POST', as: 'A', body: { action: 'fetch', scheduled_post_id: 'sp-a' } });
+    expect(b.status).toBe(503);
+    expect(b.body).toMatchObject({ success: false, code: 'YOUTUBE_QUOTA_UNKNOWN', retryable: true });
+    expect(mockGetComments).not.toHaveBeenCalled();
+  });
+
+  it('PL-265: no company on the account -> 409 NOT retryable; the company unreadable -> 503 retryable', async () => {
+    mockIngestComments.mockImplementationOnce(async () => ({ success: false, ingested: 0, error: 'YT_METER_NO_TENANT: x', failure: 'tenant' }) as any);
+    const a = await invoke(handler, { method: 'POST', as: 'A', body: { action: 'fetch', scheduled_post_id: 'sp-a' } });
+    expect(a.status).toBe(409);
+    expect(a.body).toMatchObject({ success: false, code: 'ACCOUNT_COMPANY_MISSING', retryable: false });
+    expect(JSON.stringify(a.body)).not.toContain('YT_METER_NO_TENANT');
+    mockIngestComments.mockImplementationOnce(async () => ({ success: false, ingested: 0, error: 'Publishing organization could not be resolved', failure: 'tenant_unreadable' }) as any);
+    const b = await invoke(handler, { method: 'POST', as: 'A', body: { action: 'fetch', scheduled_post_id: 'sp-a' } });
+    expect(b.status).toBe(503);
+    expect(b.body).toMatchObject({ success: false, code: 'ACCOUNT_COMPANY_UNREADABLE', retryable: true });
+  });
+
   it('G (b)(c) round 3 NB-4: the platform says not found -> 404, NOT retryable', async () => {
     mockIngestComments.mockImplementationOnce(async () => ({ success: false, ingested: 0, error: 'not found', failure: 'not_found' }) as any);
     const r = await invoke(handler, { method: 'POST', as: 'A', body: { action: 'fetch', scheduled_post_id: 'sp-a' } });

@@ -1,6 +1,7 @@
 import { ownedDbTable } from '../db/writeOwner';
 import { integrationUseDecisionFor, socialProviderKey } from './tpig/integrationGate';
-import { resolvePublishingOrganization } from './creator/publishingOrganizationResolver';
+import { resolvePublishingOrganization, PublishingOrgReadError } from './creator/publishingOrganizationResolver';
+import { isYouTubeQuotaRefusal } from './youtube/youtubeQuotaLedger';
 /**
  * Engagement Ingestion Service
  *
@@ -161,6 +162,12 @@ function fetchCommentsFromPlatform(
  * A fetch that did not answer in time. AbortSignal.timeout rejects with a DOMException
  * named 'TimeoutError' (an explicit abort is 'AbortError').
  */
+/** PL-265: a YouTube read refused for want of a company (by name + code, so a second module copy still matches). */
+function isYouTubeMeterNoTenant(e: unknown): boolean {
+  const x = e as { name?: unknown; code?: unknown } | null;
+  return !!x && x.name === 'YouTubeMeterNoTenantError' && x.code === 'YT_METER_NO_TENANT';
+}
+
 function isRequestTimeout(e: unknown): boolean {
   const name = String((e as { name?: unknown } | null)?.name ?? '');
   return name === 'TimeoutError' || name === 'AbortError';
@@ -176,20 +183,27 @@ function isRequestTimeout(e: unknown): boolean {
  * token: an expired credential therefore produced two guaranteed-failing
  * provider calls per post per cycle (observed as 88 provider errors for 44
  * attempts). A provider that has already said 401 or 404 will say it again.
+ *
+ * PL-265: `organizationId` is the company a YouTube read is metered under (null/undefined for other platforms; the
+ * YouTube adapter refuses a read without one). A meter refusal is rethrown: the request was deliberately NOT made, and
+ * the legacy fetcher must never be tried in its place (it would be an unmetered read).
  */
 async function fetchCommentsWithAdapterFallback(
   platform: string,
   platformPostId: string,
-  accessToken: string
+  accessToken: string,
+  organizationId?: string | null,
 ): Promise<any> {
   const adapter = getPlatformAdapter(platform);
   if (adapter) {
     try {
-      return await adapter.fetchComments({ platformPostId, accessToken });
+      return await adapter.fetchComments({ platformPostId, accessToken, organizationId });
     } catch (e: any) {
       // A real provider response — the request was made and answered. Retrying
       // it through the legacy path would only duplicate the failure.
       if (isProviderRequestError(e)) throw e;
+      // PL-265: the YouTube meter refused (quota) or there is no company to meter under: nothing was sent.
+      if (isYouTubeQuotaRefusal(e) || isYouTubeMeterNoTenant(e)) throw e;
       // A request that TIMED OUT was made and not answered; re-issuing it through the
       // legacy fetcher doubled the wait (2 x the request timeout per post).
       if (isRequestTimeout(e)) throw e;
@@ -704,6 +718,10 @@ export type IngestFailureKind =
   | 'integration_refused' // TPIG: the tenant's integration agreement refused this use (nothing read or sent)
   | 'integration_unreadable' // TPIG: the agreement could not be READ (a read failure, not a refusal; retry)
   | 'not_published'   // the post has no platform_post_id yet (nothing to read)
+  | 'quota'           // PL-265: the YouTube quota ledger refused the read (over a limit / the day exhausted); nothing sent
+  | 'quota_unknown'   // PL-265: the ledger could not be read, so the read was refused (fail closed; retry)
+  | 'tenant'          // PL-265: the YouTube account has no company to meter the read under (YT_METER_NO_TENANT); nothing sent
+  | 'tenant_unreadable' // PL-265: the account's company could not be READ (a read failure, not "no company"; retry)
   | 'provider';       // any other provider or persistence failure
 
 export type IngestCommentsResult = {
@@ -903,6 +921,18 @@ export async function ingestComments(
     // G (b)(c) round 3 NB-1: an UNREADABLE agreement is not a refusal (carry the code).
     return { success: false, ingested: 0, error: tpigUse.reason, failure: tpigUse.code === 'TPIG_AGREEMENT_UNREADABLE' ? 'integration_unreadable' : 'integration_refused' };
   }
+  // PL-265: a YouTube comment read is metered under the company of the post's OWN account (the same resolver as the
+  // TPIG gate above). Resolved for YouTube ONLY. An unreadable company stops here (retry, nothing read); a missing one
+  // (null) is passed on and refused by the adapter's meter before any request ('tenant').
+  let youtubeCompanyId: string | null = null;
+  if (post.platform.toLowerCase().trim() === 'youtube') {
+    try {
+      youtubeCompanyId = await resolvePublishingOrganization({ socialAccountId: post.social_account_id || null });
+    } catch (e: unknown) {
+      if (!(e instanceof PublishingOrgReadError)) throw e;
+      return { success: false, ingested: 0, error: e.message, failure: 'tenant_unreadable' };
+    }
+  }
   let token = await getToken(post.social_account_id);
   if (!token?.access_token) {
     return { success: false, ingested: 0, error: 'No access token for social account', failure: 'config' };
@@ -947,7 +977,7 @@ export async function ingestComments(
   try {
     let raw: any;
     try {
-      raw = await fetchCommentsWithAdapterFallback(post.platform, platformPostId, token.access_token);
+      raw = await fetchCommentsWithAdapterFallback(post.platform, platformPostId, token.access_token, youtubeCompanyId);
     } catch (firstErr: any) {
       if (!isAuthFailure(firstErr)) throw firstErr;
       // The provider rejected the credential. Refresh ONCE and retry ONCE —
@@ -977,7 +1007,7 @@ export async function ingestComments(
       }
       token = refreshedToken;
       try {
-        raw = await fetchCommentsWithAdapterFallback(post.platform, platformPostId, token.access_token);
+        raw = await fetchCommentsWithAdapterFallback(post.platform, platformPostId, token.access_token, youtubeCompanyId);
       } catch (retryErr: any) {
         if (isAuthFailure(retryErr)) {
           // Refreshed credential still rejected — this is unrecoverable.
@@ -1104,7 +1134,12 @@ export async function ingestComments(
       success: false,
       ingested: 0,
       error: e?.message ?? 'Failed to fetch or persist comments',
-      failure: isRequestTimeout(e)
+      // PL-265: a meter refusal is not a provider failure (nothing was sent): its own kind, never 'provider'.
+      failure: isYouTubeQuotaRefusal(e)
+        ? (e.reason === 'quota_unknown' ? 'quota_unknown' : 'quota')
+        : isYouTubeMeterNoTenant(e)
+          ? 'tenant'
+          : isRequestTimeout(e)
         ? 'timeout'
         : isProviderRequestError(e)
           ? (e.kind === 'not_found' ? 'not_found' : e.kind === 'auth' ? 'auth' : 'provider')

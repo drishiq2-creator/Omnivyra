@@ -87,9 +87,8 @@ export const CALL_SITE_PINS: Array<{ file: string; contains: string; owner: Owne
   { file: 'backend/adapters/youtubeAdapter.ts', contains: ': await axios.put(uploadUrl, data.subarray(confirmed - start), {', owner: 'YT-01' },
   { file: 'backend/adapters/youtubeThumbnail.ts', contains: 'const resp = await axios.post(', owner: 'YT-01' },
   { file: 'backend/services/socialPlatformPublisher.ts', contains: 'youtube/v3/videos?part=snippet,status', owner: 'SOCIAL-3E' },
-  // N-b: pinned on the YOUTUBE_API use itself (a generic fetch line could stay while the call moved).
-  // The commentThreads read goes through youTubeGet, which builds `${YOUTUBE_API}/${path}` (its fetch is pinned below).
-  { file: 'backend/services/platformAdapters/youtubeAdapter.ts', contains: "await youTubeGet('commentThreads',", owner: 'YT-01' },
+  // PL-265 removed the legacy fetchComments commentThreads pin: that read now goes through readSeamFor (metered under
+  // the post account's company, METERED_SEAM below) and no longer calls youTubeGet directly.
   // 5b-pre removed two pins: the native read seam's youTubeGet call (G F2: now reached only through meteredYouTubeRead,
   // pinned by METERED_SEAM below) and the legacy replyToComment POST (it refuses before any request, R8b).
   { file: 'backend/services/platformAdapters/youtubeAdapter.ts', contains: 'const response = await fetch(u.toString(), {', owner: 'YT-01' },
@@ -211,7 +210,8 @@ describe('WP-YT-LEDGER S1: no YouTube Data API call outside the ledger (static)'
     // YT-01 on main: -2 videos.update PUTs (YT-3), +1 because the upload PUT became status-query + chunk PUTs: 16.
     // 5b: +1 the native read seam's youTubeGet call (G F2): 17.
     // 5b-pre: -1 that seam call (metered now; METERED_SEAM pins it), -1 the legacy reply POST (removed): 15.
-    expect(CALL_SITE_PINS).toHaveLength(15);
+    // PL-265: -1 the legacy fetchComments commentThreads read (metered now, through readSeamFor): 14.
+    expect(CALL_SITE_PINS).toHaveLength(14);
   });
 
   it('every pending entry names an owner and the package it moves in', () => {
@@ -232,15 +232,22 @@ describe('WP-YT-LEDGER S1: no YouTube Data API call outside the ledger (static)'
     expect(identifierUses(file, src, 'unmeteredYouTubeRead')).toBe(1);
     expect(src).toContain('meteredYouTubeRead({ companyId: company }, unmeteredYouTubeRead)');
   });
-  // G on 5271b3d73 (N3): youTubeGet itself is pinned at its current identifier count (its declaration, the metered seam's
-  // inner read, and the legacy fetchComments read - PL-265, owner YT-01). A new call site, metered or not, fails here.
-  it('METERED_SEAM (N3): youTubeGet has exactly 3 identifier uses in the adapter', () => {
+  // G on 5271b3d73 (N3): youTubeGet itself is pinned at its current identifier count. PL-265: 3 -> 2 (its declaration
+  // and the metered seam's inner read; the legacy fetchComments read now goes through readSeamFor). A new call site,
+  // metered or not, fails here.
+  it('METERED_SEAM (N3): youTubeGet has exactly 2 identifier uses in the adapter', () => {
     const file = 'backend/services/platformAdapters/youtubeAdapter.ts';
-    expect(identifierUses(file, read(file), 'youTubeGet')).toBe(3);
+    expect(identifierUses(file, read(file), 'youTubeGet')).toBe(2);
+  });
+  // PL-265: the legacy comment read is metered: fetchComments reads through readSeamFor, never youTubeGet directly.
+  it('PL-265: fetchComments reads commentThreads through the metered seam', () => {
+    const src = read('backend/services/platformAdapters/youtubeAdapter.ts');
+    expect(src).toContain("const read = readSeamFor(params.organizationId, {}, 'youtubeAdapter.fetchComments');");
+    expect(src).toContain("data = await read('commentThreads', query, params.accessToken, signal);");
   });
   it('RED CONTROL (N3): a planted youTubeGet call changes its count', () => {
     const src = read('backend/services/platformAdapters/youtubeAdapter.ts') + "\nexport const leak2 = () => youTubeGet('videos', {}, 't', new AbortController().signal, 'posts');\n";
-    expect(identifierUses('x.ts', src, 'youTubeGet')).toBe(4);
+    expect(identifierUses('x.ts', src, 'youTubeGet')).toBe(3);
   });
   it('RED CONTROL (METERED_SEAM): a second, unmetered use of the inner read changes its count', () => {
     const src = read('backend/services/platformAdapters/youtubeAdapter.ts') + '\nexport const leak = unmeteredYouTubeRead;\n';

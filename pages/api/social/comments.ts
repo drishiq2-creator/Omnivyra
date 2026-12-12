@@ -62,6 +62,17 @@ function commentFetchFailure(failure: string | undefined): { status: number; cod
       return { status: 503, code: 'INTEGRATION_STATE_UNREADABLE', message: 'The integration settings could not be read right now. Please try again.', retryable: true };
     case 'not_published':
       return { status: 409, code: 'POST_NOT_PUBLISHED', message: 'The post has not been published yet.', retryable: false };
+    case 'quota':
+      // PL-265: the YouTube quota ledger refused the read (nothing was sent): rate-limited, retry later - never 200 or 502.
+      return { status: 429, code: 'YOUTUBE_QUOTA_REFUSED', message: 'The YouTube read quota is used up for now. Please try again later.', retryable: true };
+    case 'quota_unknown':
+      // PL-265: the quota ledger could not be read, so the read was refused (fail closed): temporarily unavailable.
+      return { status: 503, code: 'YOUTUBE_QUOTA_UNKNOWN', message: 'The YouTube quota could not be checked right now. Please try again.', retryable: true };
+    case 'tenant':
+      // PL-265: the account has no company to meter the read under: retrying cannot help until it is linked.
+      return { status: 409, code: 'ACCOUNT_COMPANY_MISSING', message: 'The social account is not linked to a company, so comments cannot be fetched.', retryable: false };
+    case 'tenant_unreadable':
+      return { status: 503, code: 'ACCOUNT_COMPANY_UNREADABLE', message: 'The account settings could not be read right now. Please try again.', retryable: true };
     case 'not_found':
       // Round 3 NB-4: the platform says the post / comments resource does not exist: retrying cannot help.
       return { status: 404, code: 'COMMENTS_NOT_AVAILABLE', message: 'The platform reports that this post or its comments are not available.', retryable: false };

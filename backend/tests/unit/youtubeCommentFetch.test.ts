@@ -22,6 +22,8 @@
  * documentation; they are fixtures, not observed live responses.
  */
 
+// PL-265: the YouTube comment read is metered under a company; the shared Redis client is a stub that ADMITS every debit.
+jest.mock('../../queue/bullmqClient', () => ({ getSharedRedisClient: () => ({ eval: async () => 1, set: async () => 'OK' }) }));
 import {
   youtubeAdapter,
   YOUTUBE_COMMENT_LIMITS,
@@ -78,7 +80,7 @@ const thread = (id: string, totalReplyCount = 0, inline: string[] = []) => ({
     : {}),
 });
 
-const fetchRaw = (videoId = 'vid'): Promise<any> => youtubeAdapter.fetchComments({ platformPostId: videoId, accessToken: 'tok' });
+const fetchRaw = (videoId = 'vid'): Promise<any> => youtubeAdapter.fetchComments({ platformPostId: videoId, accessToken: 'tok', organizationId: 'co-1' });
 
 describe('typed provider errors (mocked)', () => {
   it('CRITICAL: a 401 throws ProviderRequestError(auth, 401), not a plain Error', async () => {

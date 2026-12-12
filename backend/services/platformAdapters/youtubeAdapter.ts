@@ -768,8 +768,13 @@ export const youtubeAdapter: IPlatformAdapter = {
    * `pagination.truncated` is true when a limit in YOUTUBE_COMMENT_LIMITS
    * stopped the walk, so a capped read is never mistaken for a complete one.
    * Every failure throws a ProviderRequestError with the real status.
+   *
+   * PL-265: each page is METERED under params.organizationId (the native read seam: one debit BEFORE each request).
+   * No company => YouTubeMeterNoTenantError before any debit or request; a ledger refusal => YouTubeQuotaRefusedError
+   * and that page is not requested. Neither is a provider answer, so neither touches the 403 backoff.
    */
   async fetchComments(params: FetchCommentsParams): Promise<unknown> {
+    const read = readSeamFor(params.organizationId, {}, 'youtubeAdapter.fetchComments');
     const backedOff = backoffError(params.platformPostId);
     if (backedOff) throw backedOff;
     return withRateLimit('youtube', async () => {
@@ -793,7 +798,7 @@ export const youtubeAdapter: IPlatformAdapter = {
       if (pageToken) query.pageToken = pageToken;
       let data: any;
       try {
-        data = await youTubeGet('commentThreads', query, params.accessToken, signal, 'comments');
+        data = await read('commentThreads', query, params.accessToken, signal);
       } catch (error) {
         recordCommentFetchOutcome(params.platformPostId, error);
         throw error;

@@ -5,6 +5,8 @@
  * to stop comment ingestion for EVERY tenant until a restart (Orchestration finding).
  * This suite: the LinkedIn, X and YouTube adapters (the first-choice fetchers).
  */
+// PL-265: the YouTube comment read is metered under a company; the shared Redis client is a stub that ADMITS every debit.
+jest.mock('../../queue/bullmqClient', () => ({ getSharedRedisClient: () => ({ eval: async () => 1, set: async () => 'OK' }) }));
 import { linkedinAdapter } from '../../services/platformAdapters/linkedinAdapter';
 import { twitterAdapter } from '../../services/platformAdapters/twitterAdapter';
 import { youtubeAdapter } from '../../services/platformAdapters/youtubeAdapter';
@@ -32,15 +34,16 @@ it('the default is 15 seconds', () => {
 });
 
 it.each(ADAPTERS)('%s: a request that never answers is aborted instead of hanging', async (_name, adapter) => {
-  hangingFetch();
+  const inits = hangingFetch();
   const t0 = Date.now();
-  await expect(adapter.fetchComments({ platformPostId: 'p1', accessToken: 't', timeoutMs: 50 })).rejects.toBeTruthy();
+  await expect(adapter.fetchComments({ platformPostId: 'p1', accessToken: 't', timeoutMs: 50, organizationId: 'co-1' })).rejects.toBeTruthy();
+  expect(inits).toHaveLength(1);   // PL-265: the request was MADE and aborted (not refused before it, e.g. by the meter)
   expect(Date.now() - t0).toBeLessThan(5_000);
 });
 
 it.each(ADAPTERS)('%s: the default call carries an abort signal (the 15 s default applies)', async (_name, adapter) => {
   const inits = hangingFetch();
-  const p = adapter.fetchComments({ platformPostId: 'p1', accessToken: 't' });
+  const p = adapter.fetchComments({ platformPostId: 'p1', accessToken: 't', organizationId: 'co-1' });
   p.catch(() => undefined);
   await new Promise((r) => setTimeout(r, 0));
   expect(inits).toHaveLength(1);
