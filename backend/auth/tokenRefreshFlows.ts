@@ -558,7 +558,7 @@ export async function refreshExpiringSocialAccountsForCompany(
       .eq('is_active', true)
       .or(`company_id.eq.${companyId},company_id.is.null`)
       .lt('token_expires_at', cutoffIso),
-  );
+  ).concat(await threadsEarlyRenewalAccounts(companyId, userIds, cutoffIso, summary)); // TH-01: Threads renews at <7d (helper below)
 
   summary.checked = accounts.length;
 
@@ -620,6 +620,10 @@ export async function refreshExpiringSocialAccountsForCompany(
           const refreshed = await refreshPlatformToken(acc.platform, acc.id, token);
           if (refreshed?.access_token) {
             summary.refreshed++;
+          } else if ('threadsEarlyRenewal' in acc) {
+            // TH-01: an EARLY Threads renewal (days still left on a live token) that produced nothing is counted and
+            // retried next tick, never parked; inside the 15-minute window the branch below applies as before.
+            summary.errors++;
           } else {
             // A refresh token EXISTED and still produced nothing — the provider
             // rejected it. Same terminal condition as the X branch above, so the
@@ -639,6 +643,62 @@ export async function refreshExpiringSocialAccountsForCompany(
   );
 
   return summary;
+}
+
+/** TH-01: a Threads token is renewed once fewer than this remain (CT GO 2026-12-12). */
+export const THREADS_EARLY_RENEWAL_MS = 7 * 24 * 60 * 60 * 1000;
+/** Meta refuses th_refresh_token for a token younger than 24 hours. */
+export const THREADS_MIN_TOKEN_AGE_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * TH-01: the Threads accounts the sweep renews EARLY - expiring after the 15-minute cutoff (those are already in the
+ * main read) but within THREADS_EARLY_RENEWAL_MS, and at least THREADS_MIN_TOKEN_AGE_MS old.
+ *
+ * Why early: Meta refreshes only an unexpired Threads token, so one that expires can never be renewed and the account
+ * must reconnect. The 15-minute window gave a Threads account one or two attempts; 7 days gives it hundreds.
+ *
+ * Token age: the last renewal is last_successful_refresh_at. A token never renewed by the sweep came from the connect
+ * callback, which stores only the 60-day long-lived token, so with fewer than 7 days left it is at least 53 days old.
+ *
+ * The read uses the main read's filter chain with a wider cutoff; the platform and the 15-minute exclusion are
+ * applied here. A row whose expiry cannot be read is left out (it cannot be placed in either window).
+ *
+ * A failed read is counted (summary.errors++) and logged, and the 15-minute sweep of every platform still runs:
+ * throwing here would stop every other platform's renewal over a Threads-only read.
+ */
+async function threadsEarlyRenewalAccounts(
+  companyId: string,
+  userIds: string[],
+  cutoffIso: string,
+  summary: { errors: number },
+): Promise<Array<{ id: string; platform: string; threadsEarlyRenewal: true }>> {
+  const now = Date.now();
+  const cutoffMs = Date.parse(cutoffIso);
+  let rows: Array<{ id: string; platform: string; token_expires_at?: string | null; last_successful_refresh_at?: string | null }>;
+  try {
+    rows = unwrapRows(
+      'social_accounts',
+      await ownedDbTable('social_accounts')
+        .select('id, platform, token_expires_at, last_successful_refresh_at')
+        .in('user_id', userIds)
+        .eq('is_active', true)
+        .or(`company_id.eq.${companyId},company_id.is.null`)
+        .lt('token_expires_at', new Date(now + THREADS_EARLY_RENEWAL_MS).toISOString()),
+    );
+  } catch (err: any) {
+    summary.errors++;
+    console.warn('[refreshExpiringSocialAccountsForCompany] threads early-renewal read failed:', err?.message);
+    return [];
+  }
+  return rows
+    .filter((r) => {
+      if (r.platform !== 'threads') return false;
+      const expiresAt = Date.parse(String(r.token_expires_at ?? ''));
+      if (!Number.isFinite(expiresAt) || expiresAt < cutoffMs) return false;
+      const lastRenewed = Date.parse(String(r.last_successful_refresh_at ?? ''));
+      return !(Number.isFinite(lastRenewed) && now - lastRenewed < THREADS_MIN_TOKEN_AGE_MS);
+    })
+    .map((r) => ({ id: r.id, platform: r.platform, threadsEarlyRenewal: true as const }));
 }
 
 /**
