@@ -308,7 +308,9 @@ describe('F1 round 2: a valid 2xx with NONE of the requested metrics is "not ret
     await expect(ing.ingestLinkedInPost('urn:li:share:A1', 'tok-A')).resolves.toMatchObject({ comments: 3, likes: 0 });
   });
   it.each([
-    ['instagram', 'ingestInstagramPost', 'graph.instagram.com', 'likes_count', 'likes'],
+    // 3E matrix 12-12: Instagram moved to the FB-Login host with valid metric names (was graph.instagram.com +
+    // likes_count, which encoded the bug); instagramMetricsGraphFacebook.test.ts pins the new call
+    ['instagram', 'ingestInstagramPost', 'graph.facebook.com/v22.0/post-1/insights', 'likes', 'likes'],
     ['facebook', 'ingestFacebookPost', 'graph.facebook.com', 'post_reach', 'reach'],
     ['threads', 'ingestThreadsPost', 'graph.threads.net', 'likes', 'likes'],
   ])('%s insights {data:[]} rejects; control: one metric present resolves', async (_p, fn, host, metric, field) => {

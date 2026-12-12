@@ -139,20 +139,30 @@ export async function ingestInstagramPost(
   platformPostId: string,
   accessToken: string,
 ): Promise<Partial<RawPostMetrics>> {
-  const metrics = 'impressions,reach,likes_count,comments_count,saved,shares';
+  // 3E matrix (CT 12-12), Meta docs read 2026-12-12 (instagram-media/insights). A Facebook-Login token is served on
+  // graph.facebook.com (graph.instagram.com is the Instagram-Login host). The metrics are the ones valid for BOTH
+  // FEED and REELS: `impressions` is deprecated for media created after 2024-07-02, and `likes_count` /
+  // `comments_count` are not insight metrics. `period` is set to lifetime by Meta. The token travels ONLY as the
+  // bearer (fetchJsonWithBearer), never in the URL. Album media have no insights: Meta errors, and the job records
+  // a failed read (SH-9), never zeros.
+  const metrics = ['reach', 'likes', 'comments', 'saved', 'shares', 'total_interactions', 'views'];
   const data = await fetchBody(
     'instagram',
-    `https://graph.instagram.com/${platformPostId}/insights?metric=${metrics}&period=lifetime&access_token=${accessToken}`,
+    `https://graph.facebook.com/v22.0/${encodeURIComponent(platformPostId)}/insights?metric=${metrics.join(',')}`,
     accessToken,
   );
   const byName = (name: string) =>
     (data?.data ?? []).find((m: any) => m.name === name)?.values?.[0]?.value ?? 0;
-  requireAnyInsight('instagram', data, ['impressions', 'reach', 'likes_count', 'comments_count', 'saved', 'shares']);
+  requireAnyInsight('instagram', data, metrics);
+  // `views` (plays) goes to the VIEWS field, not impressions: Meta deprecated media impressions without a stated
+  // replacement, and dashboards total "Impressions" across platforms (SystemStateDashboardMain StatTile), so plays
+  // must not be shown as impressions. impressions is left unset (not measured, stored as null by the normaliser),
+  // never 0. (CT 12-12: impressions <- views was accepted only with a UI note; this avoids the relabel.)
   return {
-    impressions: byName('impressions'),
+    views:       byName('views'),
     reach:       byName('reach'),
-    likes:       byName('likes_count'),
-    comments:    byName('comments_count'),
+    likes:       byName('likes'),
+    comments:    byName('comments'),
     saves:       byName('saved'),
     shares:      byName('shares'),
     raw:         data ?? {},
@@ -166,14 +176,15 @@ export async function ingestInstagramGrowth(
 ): Promise<Partial<AccountGrowthMetrics>> {
   const data = await fetchBody(
     'instagram',
-    `https://graph.instagram.com/${igUserId}?fields=followers_count,following_count&access_token=${accessToken}`,
+    // IG User fields (Meta ig-user reference): followers_count, follows_count (not following_count); FB-Login host.
+    `https://graph.facebook.com/v22.0/${encodeURIComponent(igUserId)}?fields=followers_count,follows_count`,
     accessToken,
   );
   requireAnyMetric('instagram', [data?.followers_count]);
   const followers = data?.followers_count ?? 0;
   return {
     followers,
-    following:     data?.following_count ?? 0,
+    following:     data?.follows_count ?? 0,
     follower_gain: followers - previousFollowers,
     raw:           data ?? {},
   };
