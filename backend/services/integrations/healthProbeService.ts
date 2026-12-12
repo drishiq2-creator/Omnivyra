@@ -19,6 +19,7 @@ import { supabase } from '../../db/supabaseClient';
 import { logger } from '../logger';
 import { getToken } from '../../auth/tokenStore';
 import { deriveConnectionState, type ConnectionState } from './connectionState';
+import { isMetaAuthErrorBody } from '../../auth/metaLongLivedToken';
 
 const PROBE_CHUNK = 5;
 const PROBE_JITTER_MAX_MS = 250;
@@ -44,7 +45,7 @@ function classifyHttp(status: number): LiveCheckStatus {
   return 'server_error';
 }
 
-async function probeOne(platform: string, accessToken: string): Promise<{ status: LiveCheckStatus; httpStatus: number | null; error: string | null }> {
+export async function probeOne(platform: string, accessToken: string): Promise<{ status: LiveCheckStatus; httpStatus: number | null; error: string | null }> {
   const url = PROBE_ENDPOINTS[platform];
   if (!url) return { status: 'ok', httpStatus: null, error: null }; // no probe implemented; treat as ok
 
@@ -57,8 +58,16 @@ async function probeOne(platform: string, accessToken: string): Promise<{ status
   try {
     // ssrf-ok: url comes from the fixed PROBE_ENDPOINTS constant table (platform API hosts)
     const res = await fetch(url, { headers });
+    let status = classifyHttp(res.status);
+    // G-16: Graph reports an invalid/expired/revoked token as HTTP 400 with
+    // error.code 190 (or 102). Counting that as a server error meant a revoked
+    // Meta token was never detected.
+    if (!res.ok && (platform === 'facebook' || platform === 'instagram')) {
+      const body = await res.json().catch(() => null);
+      if (isMetaAuthErrorBody(body)) status = 'unauthorised';
+    }
     return {
-      status: classifyHttp(res.status),
+      status,
       httpStatus: res.status,
       error: res.ok ? null : `http_${res.status}`,
     };
@@ -117,9 +126,10 @@ export async function runHealthProbeSweep(limit = 100): Promise<HealthProbeSweep
   };
 
   const nowIso = new Date().toISOString();
+  const select = 'id, platform, token_expires_at, refresh_token, refresh_status, connection_state';
   const { data: rows, error } = await supabase
     .from('social_accounts')
-    .select('id, platform, token_expires_at, refresh_token, refresh_status, connection_state')
+    .select(select)
     .eq('is_active', true)
     .or(`connection_state.eq.CONNECTED,connection_state.is.null`)
     .gt('token_expires_at', nowIso)
@@ -131,10 +141,26 @@ export async function runHealthProbeSweep(limit = 100): Promise<HealthProbeSweep
     return summary;
   }
 
-  const accounts = (rows ?? []) as Array<{
+  // G-01: a token with NO expiry (a Meta Page token from a long-lived user token)
+  // never matches `token_expires_at > now`, so it was never probed: the probe is
+  // the only scheduled check that would notice it being revoked. Same states,
+  // same bound; a failed read here skips only this half.
+  const { data: noExpiryRows, error: noExpiryError } = await supabase
+    .from('social_accounts')
+    .select(select)
+    .eq('is_active', true)
+    .or(`connection_state.eq.CONNECTED,connection_state.is.null`)
+    .is('token_expires_at', null)
+    .order('last_live_check_at', { ascending: true, nullsFirst: true })
+    .limit(limit);
+  if (noExpiryError) {
+    logger.warn('health_probe_list_failed', { message: noExpiryError.message, subset: 'no_expiry' });
+  }
+
+  const accounts = [...(rows ?? []), ...(noExpiryError ? [] : noExpiryRows ?? [])] as Array<{
     id: string;
     platform: string;
-    token_expires_at: string;
+    token_expires_at: string | null;
     refresh_token: string | null;
     refresh_status: string | null;
     connection_state: string | null;

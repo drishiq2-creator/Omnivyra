@@ -226,7 +226,10 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
   const checked_at = new Date().toISOString();
   const credentialPlatform = platform === 'threads' ? 'instagram' : platform;
-  const creds = await getOAuthCredentialsForPlatform(credentialPlatform).catch(() => null);
+  // G pass (a) round 2 NB-2: an unreadable OAuth config is reported as such (credentials_unreadable), never as
+  // "credentials missing".
+  let credentials_unreadable = false;
+  const creds = await getOAuthCredentialsForPlatform(credentialPlatform).catch(() => { credentials_unreadable = true; return null; });
   const credentials_ok = !!(creds?.client_id && creds?.client_secret);
   const credentials_source = creds?.source ?? null;
 
@@ -282,12 +285,22 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
   }
 
   if (accountId) {
-    const tokenObj = await getToken(accountId).catch(() => null);
+    // Round 5 item 8 (pre-existing): a READ failure is not "No token stored". tokenStore.getToken answers null for
+    // both, so the row is checked directly: a stored token that could not be read is reported as such.
+    let tokenReadFailed = false;
+    const tokenObj = await getToken(accountId).catch(() => { tokenReadFailed = true; return null; });
+    if (!tokenObj && !tokenReadFailed) {
+      const { data: stored, error: storedError, status: storedStatus } = await supabase
+        .from('social_accounts').select('access_token').eq('id', accountId).maybeSingle();
+      if (storedError || storedStatus !== 200 || (stored && (stored as { access_token?: unknown }).access_token)) tokenReadFailed = true;
+    }
     if (tokenObj?.access_token) {
       if (platform === 'threads') {
         return res.status(200).json({
           platform,
           credentials_ok,
+          credentials_unreadable,
+          credentials_detail: credentials_unreadable ? 'The OAuth configuration could not be read right now; try again.' : null,
           credentials_source,
           token_ok: true,
           token_detail: account_name
@@ -300,15 +313,41 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       }
 
       let tokenForValidation = tokenObj;
+      /** Round 4 NB-a: the refresh state is unknown -> no live test (it would answer OK/broken on a stale token). */
+      let refreshStateUnknown = false;
       if (platform === 'x' || platform === 'twitter') {
-        const refreshResult = await refreshTwitterTokenIfNeeded({
-          account_id: accountId,
-          access_token: tokenObj.access_token,
-          refresh_token: tokenObj.refresh_token ?? null,
-          token_expires_at: tokenObj.expires_at ?? null,
-        });
+        // G (a) round 3 N4: a near-expiry X refresh can THROW (unreadable OAuth config): answered as "could not be
+        // checked", never thrown out of the handler.
+        let refreshResult: Awaited<ReturnType<typeof refreshTwitterTokenIfNeeded>>;
+        try {
+          refreshResult = await refreshTwitterTokenIfNeeded({
+            account_id: accountId,
+            access_token: tokenObj.access_token,
+            refresh_token: tokenObj.refresh_token ?? null,
+            token_expires_at: tokenObj.expires_at ?? null,
+          });
+        } catch (refreshErr) {
+          // Round 4 NB-b: name the actual cause.
+          const configUnreadable = (refreshErr as { name?: unknown } | null)?.name === 'PlatformOAuthConfigUnreadableError';
+          refreshResult = { status: 'refresh_failed', parkable: false };
+          refreshStateUnknown = true;
+          token_ok = null;
+          token_detail = configUnreadable
+            ? 'The token could not be checked right now (the OAuth configuration could not be read); try again.'
+            : 'The token could not be checked right now (the refresh could not be completed); try again.';
+          live_check_supported = true;
+        }
 
-        if (refreshResult.status === 'requires_reconnect') {
+        if (refreshResult.status === 'refresh_failed' && refreshResult.parkable === false) {
+          // Round 4 NB-a: a NON-throwing unknown refresh state (in-lock re-read failed / rotation unverified) is the
+          // same unknown state: token_ok null, a reason, and no live test below.
+          if (!refreshStateUnknown) {
+            refreshStateUnknown = true;
+            token_ok = null;
+            token_detail = 'The token refresh state could not be confirmed right now; try again.';
+            live_check_supported = true;
+          }
+        } else if (refreshResult.status === 'requires_reconnect') {
           token_ok = false;
           // Pull the persisted error reason so the admin sees the X error
           // class (e.g. invalid_grant) instead of a generic message.
@@ -340,8 +379,13 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
         }
       }
 
-      if (token_ok === false && (token_detail === 'Reconnect required' || token_detail === 'refresh_failed')) {
+      // Round 5 item 7 (pre-existing): the details carry ': <reason>', so an exact compare never matched and a
+      // reconnect-required account could still run the live test and show OK.
+      if (token_ok === false && typeof token_detail === 'string'
+          && (token_detail.startsWith('Reconnect required') || token_detail.startsWith('refresh_failed'))) {
         // Expired X tokens without a usable refresh token cannot be validated.
+      } else if (refreshStateUnknown) {
+        // Round 3 N4 / round 4 NB-a: the refresh state could not be checked: no live test with a possibly stale token.
       } else {
         const result = await testToken(platform, tokenForValidation.access_token);
         token_ok = result.ok;
@@ -350,7 +394,10 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       }
     } else {
       token_ok = false;
-      token_detail = 'No token stored - reconnect account';
+      token_detail = tokenReadFailed
+        ? 'The stored token could not be read right now; try again.'
+        : 'No token stored - reconnect account';
+      if (tokenReadFailed) token_ok = null;
     }
   } else {
     // Note: the previous "connector-originated org token" fallback was removed
@@ -361,12 +408,17 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       ? live_check_supported
         ? 'No connected account found - connect an account to test live'
         : 'Live verification is not implemented for this platform yet'
-      : null;
+      : credentials_unreadable
+        ? 'The OAuth configuration could not be read right now; try again.'
+        : null;
   }
 
   return res.status(200).json({
     platform,
     credentials_ok,
+    credentials_unreadable,
+    // Round 3 N4: on EVERY branch (not only the no-account one).
+    credentials_detail: credentials_unreadable ? 'The OAuth configuration could not be read right now; try again.' : null,
     credentials_source,
     token_ok,
     token_detail,

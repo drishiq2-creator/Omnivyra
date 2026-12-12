@@ -17,7 +17,7 @@ import { setPrivateCache, CACHE_TTL } from '../../../lib/platform/httpCache';
 import { enforceCompanyAccess } from '../../../backend/services/userContextService';
 import { normalizePlatform } from '../../../utils/platformIcons';
 import {
-  getPlatformsNeedingReconnectForOrg,
+  getReconnectHealthForOrg,
   getPlatformsWithActiveSocialAccountsForOrg,
   getPlatformsWithTokensForOrg,
 } from '../../../backend/services/platformTokenService';
@@ -67,12 +67,12 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
     let tokenPlatforms: string[];
     let activeSocialPlatforms: string[];
-    let parkedPlatforms: string[];
+    let reconnectHealth: Awaited<ReturnType<typeof getReconnectHealthForOrg>>;
     try {
-      [tokenPlatforms, activeSocialPlatforms, parkedPlatforms] = await Promise.all([
+      [tokenPlatforms, activeSocialPlatforms, reconnectHealth] = await Promise.all([
         getPlatformsWithTokensForOrg(companyId),
         getPlatformsWithActiveSocialAccountsForOrg(companyId),
-        getPlatformsNeedingReconnectForOrg(companyId),
+        getReconnectHealthForOrg(companyId),
       ]);
     } catch (readErr) {
       // A failed read is not "nothing connected": say so, so the page can show an error instead of hiding platforms.
@@ -81,13 +81,20 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     }
 
     const platforms = expandPlatforms([...activeSocialPlatforms, ...tokenPlatforms]);
-    const connected = new Set(platforms);
-    const reconnect_platforms = expandPlatforms(parkedPlatforms).filter((p) => !connected.has(p));
+    // GAP-ENG-01: a platform needs reconnect unless some account on it is HEALTHY. "Connected" alone is not
+    // healthy: an active account the provider has rejected (PROVIDER_REAUTH_REQUIRED / TOKEN_EXPIRED) is listed
+    // in `platforms` AND flagged here. `needs_reconnect` is the explicit per-platform field (with its reason).
+    const healthy = new Set(expandPlatforms(reconnectHealth.healthyPlatforms));
+    const needs_reconnect: Record<string, string> = {};
+    for (const [p, reason] of Object.entries(reconnectHealth.needsReconnect)) {
+      for (const alias of expandPlatforms([p])) if (!healthy.has(alias)) needs_reconnect[alias] = reason;
+    }
+    const reconnect_platforms = Object.keys(needs_reconnect).sort();
 
     // OPT-002: P3 private, STANDARD (60 s). TTL-only invalidation — connect/
     // disconnect happen on other URIs; the consumer never refetches after them.
     setPrivateCache(res, CACHE_TTL.STANDARD);
-    return res.status(200).json({ platforms, reconnect_platforms });
+    return res.status(200).json({ platforms, reconnect_platforms, needs_reconnect });
   } catch (err) {
     console.error('[engagement/integrations]', err);
     return res.status(500).json({

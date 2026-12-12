@@ -6,7 +6,8 @@
  */
 import * as ts from 'typescript';
 
-export const SEAMS: readonly string[] = ['publishToPlatform', 'publishThread', 'resumeThreadPublish', 'getToken', 'getCmsAdapter', 'getValidAccessToken'];
+// G pass (a) round 5 item 10: readConnectorToken (platformTokenService's own token read since round 4) is a seam too.
+export const SEAMS: readonly string[] = ['publishToPlatform', 'publishThread', 'resumeThreadPublish', 'getToken', 'getCmsAdapter', 'getValidAccessToken', 'readConnectorToken'];
 export const GATE_ADAPTERS: readonly string[] = [
   'refuseIfNoIntegrationAgreement', 'redirectIfNoIntegrationAgreement', 'assertIntegrationAgreements',
   'assertIntegrationAgreement', 'integrationUseDecision', 'integrationUseDecisionFor',

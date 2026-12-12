@@ -8,6 +8,7 @@ import { checkAndGrantSetupCredits } from '../../../../backend/services/earnCred
 import { syncInstagramAndThreadsFromMeta } from '../../../../backend/services/metaDerivedAccountsService';
 import { supabase } from '../../../../backend/db/supabaseClient';
 import { encryptTokenColumns, setToken } from '../../../../backend/auth/tokenStore';
+import { exchangeForLongLivedMetaUserToken } from '../../../../backend/auth/metaLongLivedToken';
 import { persistGrantedScopesByPlatformUser, normaliseScopes } from '../../../../backend/auth/oauthScopePersistence';
 import { logOAuthEvent, safeHost } from '../../../../backend/auth/oauthTelemetry';
 import { describeProviderError } from '../../../../backend/auth/safeErrorLog';
@@ -311,23 +312,33 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     }
 
     const tokenData = await tokenResponse.json();
-    const longLivedResponse = await fetch(
-      `https://graph.facebook.com/v22.0/oauth/access_token?` +
-        new URLSearchParams({
-          grant_type: 'fb_exchange_token',
-          client_id: oauthCredentials.client_id,
-          client_secret: oauthCredentials.client_secret,
-          fb_exchange_token: tokenData.access_token,
-        })
-    );
-    const longLivedData = longLivedResponse.ok ? await longLivedResponse.json() : tokenData;
-    const accessToken = longLivedData.access_token ?? tokenData.access_token;
+    // G-01: the long-lived exchange is required (see metaLongLivedToken.ts); a failure
+    // is refused, never stored as the short-lived token.
+    const longLived = await exchangeForLongLivedMetaUserToken(tokenData.access_token, oauthCredentials);
+    if (longLived.ok === false) {
+      logOAuthEvent({
+        event: 'oauth_failure',
+        provider: 'instagram',
+        callback_host: callbackHost,
+        company_id: companyId ?? null,
+        state_user_id: stateUserId ?? null,
+        failure_point: 'token_exchange_failed',
+        failure_detail: `long_lived_exchange_failed HTTP ${longLived.httpStatus ?? 'network'}`,
+      });
+      throw new Error('Instagram did not issue a long-lived token. Please try connecting again.');
+    }
+    const longLivedData = { scope: longLived.scope };
+    const accessToken = longLived.accessToken;
 
     if (config.META_DEBUG) {
-      const accountsDebug = await readMetaJson(
-        `https://graph.facebook.com/v22.0/me/accounts?access_token=${encodeURIComponent(accessToken)}`
-      );
-      console.log('META DEBUG /me/accounts:', JSON.stringify(accountsDebug, null, 2));
+      // Never log the raw /me/accounts body: it carries every Page's access_token.
+      const accountsDebug = (await readMetaJson(
+        `https://graph.facebook.com/v22.0/me/accounts?fields=id,name,instagram_business_account{id}&access_token=${encodeURIComponent(accessToken)}`
+      )) as { data?: Array<{ id?: string; name?: string; instagram_business_account?: { id?: string } }> } | null;
+      console.log('META DEBUG /me/accounts:', JSON.stringify((accountsDebug?.data ?? []).map((p) => ({
+        page_id: p?.id ?? null,
+        has_instagram: Boolean(p?.instagram_business_account?.id),
+      }))));
 
       const tokenDebug = await readMetaJson(
         `https://graph.facebook.com/v22.0/debug_token?` +
@@ -339,8 +350,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       console.log('META DEBUG /debug_token:', JSON.stringify(tokenDebug, null, 2));
     }
 
-    const expiresIn = longLivedData.expires_in || tokenData.expires_in || 5184000;
-    const expiresAt = new Date(Date.now() + expiresIn * 1000).toISOString();
+    // The USER token's expiry; Page tokens derived from it get none (G-01).
+    const expiresAt = longLived.expiresAt;
     const permissions = String(tokenData.scope || longLivedData.scope || '')
       .split(',')
       .map((item) => item.trim())
@@ -361,6 +372,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       companyId: companyId || null,
       accessToken,
       expiresAt,
+      pageTokensFromLongLivedUserToken: true,
       permissions,
     });
 

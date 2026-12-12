@@ -22,12 +22,13 @@ import { getToken, setToken, markSocialAccountNeedsReauth, TokenObject } from '.
 import { supabase } from '../db/supabaseClient';
 import { config } from '@/config';
 import { getOAuthCredentialsForPlatform } from './oauthCredentialResolver';
+import { PlatformOAuthConfigUnreadableError } from '../services/platformOauthConfigService';
 import { withRefreshLock } from './refreshLock';
 import { buildXRefreshLockKey } from './refreshAccountResolver';
 // SEC91-B6: never log raw AxiosErrors / provider bodies (they carry client secrets / tokens).
 import { describeProviderError } from './safeErrorLog';
 
-import { refreshLinkedInToken, refreshTwitterTokenIfNeeded, refreshTwitterToken, refreshFacebookToken, refreshInstagramToken, refreshYouTubeToken } from './tokenRefreshCore';
+import { refreshLinkedInToken, refreshTwitterTokenIfNeeded, refreshTwitterToken, refreshFacebookToken, refreshInstagramToken, refreshYouTubeToken, refreshThreadsToken, RefreshStateUnknownError } from './tokenRefreshCore';
 import { recordRefreshOutcome, redactCredentials, type RefreshOutcomeStatus } from './tokenRefreshCore';
 
 export async function refreshSpotifyToken(
@@ -351,7 +352,7 @@ const PLATFORM_REFRESHERS: Record<string, (id: string, t: TokenObject) => Promis
   linkedin: refreshLinkedInToken,
   facebook: refreshFacebookToken,
   instagram: refreshInstagramToken,
-  threads: refreshInstagramToken,
+  threads: refreshThreadsToken, // TH-01: Threads tokens refresh via th_refresh_token, never fb_exchange_token
   youtube: refreshYouTubeToken,
   tiktok: refreshTikTokToken,
   spotify: refreshSpotifyToken,
@@ -400,7 +401,7 @@ export async function refreshPlatformToken(
   // No refresh token is NOT a failure: there is nothing to rotate, and the
   // account may be perfectly healthy (LinkedIn and Facebook long-lived tokens
   // carry none). Recorded as a skip so it can never park the account.
-  if (!currentToken.refresh_token) {
+  if (!currentToken.refresh_token && platformLower !== 'threads') { // TH-01: Threads has none; its access token IS refreshed
     await safeRecord(socialAccountId, 'skipped', null);
     return null;
   }
@@ -421,22 +422,27 @@ export async function refreshPlatformToken(
     // The refresher swallowed its own provider error and returned null, so the
     // terminal signal is not visible here. Transient is the SAFE reading: it
     // never parks a live account on one bad response, and bounded retries still
-    // park it at the ceiling if it never recovers.
-    await safeRecord(socialAccountId, 'failed', 'refresh_returned_no_token');
+    // park it at the ceiling if it never recovers (TH-01 F1: only inside REFRESH_BUFFER_MS of expiry).
+    await safeRecord(socialAccountId, failedClassFor(currentToken), 'refresh_returned_no_token');
     return null;
   } catch (err: unknown) {
+    // G pass (a) round 2 B-1: the app's OWN OAuth config could not be read. That says nothing about this account's
+    // token: nothing is recorded (no 'failed', no retry count), and the throw reaches the caller, which must not
+    // park (the sweep counts an error; publish fails 'temporarily unavailable'). Returning null here read as
+    // "provider rejected" and parked every account near expiry on one read blip. TH-01: RefreshStateUnknownError too (defer).
+    if (err instanceof PlatformOAuthConfigUnreadableError || err instanceof RefreshStateUnknownError) throw err;
     // Reported as 'failed' WITH the provider text: the recorder's existing state
     // machine is what classifies terminal from transient (invalid_grant ->
     // PROVIDER_REAUTH_REQUIRED, invalid_client -> fatal, everything else ->
     // bounded retry). Re-deriving that here would duplicate a proven decision
-    // and let the two copies drift.
+    // and let the two copies drift. TH-01 F4: a classified definite refusal -> requires_reconnect; F1: early -> failed_early.
     const raw = err instanceof Error ? err.message : String(err);
     // Providers sometimes echo the offending token back in the error body, and
     // this string is persisted. Scrub the values we know are secret first.
     const message = (typeof redactCredentials === 'function'
       ? redactCredentials(raw, [currentToken.access_token, currentToken.refresh_token])
       : raw).slice(0, 300);
-    await safeRecord(socialAccountId, 'failed', message);
+    await safeRecord(socialAccountId, (err as Error | null)?.name === 'RefreshReauthRequiredError' ? 'requires_reconnect' : failedClassFor(currentToken), message);
     return null;
   }
 }
@@ -552,7 +558,7 @@ export async function refreshExpiringSocialAccountsForCompany(
       .eq('is_active', true)
       .or(`company_id.eq.${companyId},company_id.is.null`)
       .lt('token_expires_at', cutoffIso),
-  );
+  ).concat(await threadsEarlyRenewalAccounts(companyId, userIds, cutoffIso, summary)); // TH-01: Threads renews at <7d (helper below)
 
   summary.checked = accounts.length;
 
@@ -603,7 +609,7 @@ export async function refreshExpiringSocialAccountsForCompany(
             summary.skipped++;
           }
         } else {
-          if (!token.refresh_token) {
+          if (!token.refresh_token && String(acc.platform).toLowerCase() !== 'threads') { // TH-01: Threads has none; its token is refreshed itself
             // Nothing to attempt — this platform's credential is not refreshable
             // (LinkedIn/Facebook issue long-lived tokens and no refresh token).
             // Not an error, and NOT grounds to park: the access token may still
@@ -615,14 +621,14 @@ export async function refreshExpiringSocialAccountsForCompany(
           if (refreshed?.access_token) {
             summary.refreshed++;
           } else {
-            // A refresh token EXISTED and still produced nothing — the provider
-            // rejected it. Same terminal condition as the X branch above, so the
-            // same treatment, platform-agnostically.
+            // Nothing came back. That alone says nothing about the credential: refreshPlatformToken returns null for a
+            // provider timeout, a 5xx and an unreadable answer as well as for a rejection. Parking on every null
+            // (TH-01 B1 / PL-273) disconnected a healthy account on one timeout minutes before expiry; the next tick
+            // never selected it again (is_active rows only), and an expired Threads token can never be refreshed.
+            // TH-01 F3: the sweep only COUNTS. Parking belongs to the shared recorder, which sets is_active=false in the
+            // same write as PROVIDER_REAUTH_REQUIRED (requires_reconnect / invalid_grant / ceiling). Reading that status
+            // back here could see a STALE value (a lost recorder write, no refresher, a failed reset on reconnect).
             summary.errors++;
-            await markSocialAccountNeedsReauth(
-              acc.id,
-              `${acc.platform} refresh: rejected with a stored refresh credential`,
-            );
           }
         }
       } catch (err: any) {
@@ -633,6 +639,74 @@ export async function refreshExpiringSocialAccountsForCompany(
   );
 
   return summary;
+}
+
+/**
+ * TH-01 F1 (CT 2026-12-12): the recorder class for a failed refresh. While the token is still more than REFRESH_BUFFER_MS
+ * from expiry (the Threads 7-day early-renewal window), a failure must NOT consume the retry ceiling: 'failed_early' is
+ * recorded like a timeout (REFRESH_FAILED_RETRYABLE, retry count untouched, the real error text kept). Otherwise four
+ * failures in 40 minutes parked a live token with days left. Inside the window, or with no readable expiry, the ceiling
+ * binds as before ('failed'). A definite refusal is classified separately (requires_reconnect), early or not.
+ */
+function failedClassFor(currentToken: TokenObject): 'failed' | 'failed_early' {
+  const expiresAt = Date.parse(String(currentToken?.expires_at ?? ''));
+  return Number.isFinite(expiresAt) && expiresAt > Date.now() + REFRESH_BUFFER_MS ? 'failed_early' : 'failed';
+}
+
+/** TH-01: a Threads token is renewed once fewer than this remain (CT GO 2026-12-12). */
+export const THREADS_EARLY_RENEWAL_MS = 7 * 24 * 60 * 60 * 1000;
+/** Meta refuses th_refresh_token for a token younger than 24 hours. */
+export const THREADS_MIN_TOKEN_AGE_MS = 24 * 60 * 60 * 1000;
+
+/**
+ * TH-01: the Threads accounts the sweep renews EARLY - expiring after the 15-minute cutoff (those are already in the
+ * main read) but within THREADS_EARLY_RENEWAL_MS, and at least THREADS_MIN_TOKEN_AGE_MS old.
+ *
+ * Why early: Meta refreshes only an unexpired Threads token, so one that expires can never be renewed and the account
+ * must reconnect. The 15-minute window gave a Threads account one or two attempts; 7 days gives it hundreds.
+ *
+ * Token age: the last renewal is last_successful_refresh_at. A token never renewed by the sweep came from the connect
+ * callback, which stores only the 60-day long-lived token, so with fewer than 7 days left it is at least 53 days old.
+ *
+ * The read uses the main read's filter chain with a wider cutoff; the platform and the 15-minute exclusion are
+ * applied here. A row whose expiry cannot be read is left out (it cannot be placed in either window).
+ *
+ * A failed read is counted (summary.errors++) and logged, and the 15-minute sweep of every platform still runs:
+ * throwing here would stop every other platform's renewal over a Threads-only read.
+ */
+async function threadsEarlyRenewalAccounts(
+  companyId: string,
+  userIds: string[],
+  cutoffIso: string,
+  summary: { errors: number },
+): Promise<Array<{ id: string; platform: string }>> {
+  const now = Date.now();
+  const cutoffMs = Date.parse(cutoffIso);
+  let rows: Array<{ id: string; platform: string; token_expires_at?: string | null; last_successful_refresh_at?: string | null }>;
+  try {
+    rows = unwrapRows(
+      'social_accounts',
+      await ownedDbTable('social_accounts')
+        .select('id, platform, token_expires_at, last_successful_refresh_at')
+        .in('user_id', userIds)
+        .eq('is_active', true)
+        .or(`company_id.eq.${companyId},company_id.is.null`)
+        .lt('token_expires_at', new Date(now + THREADS_EARLY_RENEWAL_MS).toISOString()),
+    );
+  } catch (err: any) {
+    summary.errors++;
+    console.warn('[refreshExpiringSocialAccountsForCompany] threads early-renewal read failed:', err?.message);
+    return [];
+  }
+  return rows
+    .filter((r) => {
+      if (String(r.platform).toLowerCase() !== 'threads') return false;
+      const expiresAt = Date.parse(String(r.token_expires_at ?? ''));
+      if (!Number.isFinite(expiresAt) || expiresAt < cutoffMs) return false;
+      const lastRenewed = Date.parse(String(r.last_successful_refresh_at ?? ''));
+      return !(Number.isFinite(lastRenewed) && now - lastRenewed < THREADS_MIN_TOKEN_AGE_MS);
+    })
+    .map((r) => ({ id: r.id, platform: r.platform }));
 }
 
 /**

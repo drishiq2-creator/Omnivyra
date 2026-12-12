@@ -167,6 +167,15 @@ export default function EngagementPlatformSettings({ companyId, platform }: Enga
     <div className="space-y-8" data-engagement-settings-platform={platform}>
       <Section anchor={ENGAGEMENT_SETTINGS_ANCHORS.connection} title="Connection" testId="eng-settings-connection">
         <ConnectionCard label={label} status={connection} error={integrationsError} onRetry={() => { void refreshIntegrations(); }} />
+        {browserPlatform === 'x' && connection === 'connected' ? (
+          // X closure (2026-12-08): DMs need permissions added on 8 Dec 2026. An X
+          // connection made before then does not have them, and Omnivyra never assumes a permission
+          // that was not granted, so say plainly how to enable them.
+          <p className="mt-3 text-sm text-gray-600" data-testid="eng-settings-x-reconnect-note">
+            X direct messages need X&apos;s direct message permissions. If you connected X before
+            8 December 2026, reconnect X to enable them; publishing and mentions keep working either way.
+          </p>
+        ) : null}
       </Section>
 
       {isLinkedIn ? (

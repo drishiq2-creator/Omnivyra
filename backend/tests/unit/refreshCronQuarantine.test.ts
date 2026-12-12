@@ -94,6 +94,8 @@ beforeEach(() => {
 });
 
 const run = () => refreshExpiringSocialAccountsForCompany('co-1');
+// SOCIAL-3E C1: no spy or per-test implementation leaks into a later case.
+afterEach(() => jest.restoreAllMocks());
 
 describe('A — X: provider rejection is terminal', () => {
   beforeEach(() => { accountRows = [{ id: 'acct-x', platform: 'x' }]; });
@@ -158,16 +160,21 @@ describe('A — X: provider rejection is terminal', () => {
 });
 
 describe('B — non-X platforms use the same contract', () => {
-  it('CRITICAL: a stored refresh credential that yields nothing parks the account', async () => {
+  it('CRITICAL (TH-01 B1/F3, PL-273): a refresh that yields nothing is COUNTED and never parked by the sweep (the recorder owns parking)', async () => {
+    // A null also means a timeout / 5xx / unreadable answer, so parking on it disconnected healthy accounts. The shared
+    // recorder parks (is_active=false) in the same write as PROVIDER_REAUTH_REQUIRED when the outcome is terminal.
     accountRows = [{ id: 'acct-yt', platform: 'youtube' }];
     mockGetToken.mockResolvedValue({ access_token: 'a', refresh_token: 'r' });
-    const flows = await import('../../auth/tokenRefreshFlows');
-    jest.spyOn(flows, 'refreshPlatformToken' as never).mockResolvedValue(null as never);
+    // The null is made explicit HERE (SOCIAL-3E C1): the real dispatcher calls the youtube refresher, which answers null.
+    // (A spy on flows.refreshPlatformToken would not intercept: the sweep calls it through its in-module binding.)
+    const core = jest.requireMock('../../auth/tokenRefreshCore') as { refreshYouTubeToken: jest.Mock };
+    core.refreshYouTubeToken.mockResolvedValueOnce(null);
 
     const s = await refreshExpiringSocialAccountsForCompany('co-1');
 
-    expect(s.errors).toBeGreaterThanOrEqual(1);
-    expect(mockMarkNeedsReauth).toHaveBeenCalledWith('acct-yt', expect.stringContaining('youtube'));
+    expect(core.refreshYouTubeToken).toHaveBeenCalledTimes(1);
+    expect(s.errors).toBe(1);
+    expect(mockMarkNeedsReauth).not.toHaveBeenCalled();
   });
 
   it('CRITICAL: NO refresh credential is skipped, never parked', async () => {

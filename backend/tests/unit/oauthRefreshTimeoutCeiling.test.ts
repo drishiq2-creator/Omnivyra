@@ -29,7 +29,8 @@ jest.mock('../../auth/oauthCredentialResolver', () => ({
   getOAuthCredentialsForPlatform: async () => ({ client_id: 'id', client_secret: 'secret' }),
 }));
 jest.mock('../../auth/tokenStore', () => ({
-  getToken: async () => null, setToken: jest.fn(), markSocialAccountNeedsReauth: jest.fn(),
+  // NB-2: the X refresh re-reads the token inside the lock; the DB holds the same expired token as the input.
+  getToken: async () => ({ access_token: 'a', refresh_token: 'r', expires_at: '2000-01-01T00:00:00Z' }), setToken: jest.fn(), markSocialAccountNeedsReauth: jest.fn(),
 }));
 let axiosMode: 'timeout' | '503' | 'x400-timeout-text' = 'timeout';
 jest.mock('../../auth/refreshLock', () => ({ withRefreshLock: (_k: string, fn: () => unknown) => fn() }));

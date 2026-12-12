@@ -22,7 +22,6 @@ import {
 } from './oauthRefreshTimeout';
 import { getToken, setToken, TokenObject } from './tokenStore';
 import { supabase } from '../db/supabaseClient';
-import { config } from '@/config';
 import { getOAuthCredentialsForPlatform } from './oauthCredentialResolver';
 import { withRefreshLock } from './refreshLock';
 import { buildXRefreshLockKey } from './refreshAccountResolver';
@@ -44,6 +43,11 @@ export type TwitterTokenRefreshResult = {
   refresh_token?: string | null;
   token_expires_at?: string | null;
   status: TwitterTokenRefreshStatus;
+  /**
+   * G pass (a) round 2 NB-3: false when a 'refresh_failed' proves nothing about the credential (the in-lock re-read
+   * failed, or a rotated token's storage could not be verified). Callers must not park on it. Absent = unchanged.
+   */
+  parkable?: boolean;
 };
 
 function isExpiredOrNearExpiry(expiresAt: string | null | undefined): boolean {
@@ -66,8 +70,8 @@ export async function refreshLinkedInToken(
   }
 
   const credentials = await getOAuthCredentialsForPlatform('linkedin');
-  const clientId = credentials?.client_id || config.LINKEDIN_CLIENT_ID;
-  const clientSecret = credentials?.client_secret || config.LINKEDIN_CLIENT_SECRET;
+  const clientId = credentials?.client_id; // B-3: no env fallback here (the resolver owns it; a disabled platform has none)
+  const clientSecret = credentials?.client_secret;
 
   if (!clientId || !clientSecret) {
     console.error('âŒ LinkedIn credentials not configured');
@@ -132,6 +136,46 @@ export async function refreshLinkedInToken(
  * resort fallback (X spec says rotation is mandatory; absence of a new
  * refresh_token in the response is anomalous and worth a loud warning).
  */
+/** X-1: waits between attempts to store a rotated X token (3 attempts in total). */
+export const ROTATION_PERSIST_BACKOFF_MS: number[] = [250, 1000];
+
+/** Store a rotated token, retrying; true once stored. Never logs a token value. */
+async function persistRotatedTokenWithRetry(accountId: string, token: TokenObject): Promise<boolean> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      await setToken(accountId, token);
+      return true;
+    } catch (err: unknown) {
+      console.warn('[tokenRefresh] storing rotated X token failed', JSON.stringify({
+        account_id: accountId,
+        attempt: attempt + 1,
+        // The DB error text can quote the failing row (encrypted token columns): name only.
+        error: err instanceof Error ? err.name : 'unknown',
+      }));
+      const wait = ROTATION_PERSIST_BACKOFF_MS[attempt];
+      if (wait === undefined) return false;
+      await new Promise((r) => setTimeout(r, wait));
+    }
+  }
+}
+
+/**
+ * G pass (a) NB-c: after every write attempt reported a failure, was the rotated token stored anyway (the commit
+ * succeeded and the response was lost)? true = the row holds exactly the rotated pair; false = it holds another
+ * token (the write really failed); 'unknown' = the row could not be read (getToken answers null on a read error,
+ * which is not proof of absence). Never logs a token value.
+ */
+async function rotatedTokenIsStored(accountId: string, rotated: TokenObject): Promise<boolean | 'unknown'> {
+  let current: TokenObject | null;
+  try {
+    current = await getToken(accountId);
+  } catch {
+    return 'unknown';
+  }
+  if (!current) return 'unknown';
+  return current.access_token === rotated.access_token && (current.refresh_token ?? null) === (rotated.refresh_token ?? null);
+}
+
 export async function refreshTwitterTokenIfNeeded(
   account: TwitterTokenRefreshInput
 ): Promise<TwitterTokenRefreshResult> {
@@ -153,7 +197,7 @@ export async function refreshTwitterTokenIfNeeded(
   const lockKey = buildXRefreshLockKey(account.account_id);
   return withRefreshLock<TwitterTokenRefreshResult>(
     lockKey,
-    () => doRefreshTwitterTokenInner(account),
+    () => doRefreshTwitterTokenLocked(account),
     {
       access_token: account.access_token,
       refresh_token: account.refresh_token ?? null,
@@ -171,7 +215,9 @@ export async function refreshTwitterTokenIfNeeded(
  * â€” the token is still valid, or the account has no refresh token to rotate.
  * It is NOT a failed refresh and must never park an account.
  */
-export type RefreshOutcomeStatus = 'success' | 'failed' | 'requires_reconnect' | 'skipped';
+// 'failed_early' (TH-01 F1): a failure while the token is still more than REFRESH_BUFFER_MS from expiry - recorded like a
+// timeout (retryable, never consumes the ceiling). Chosen by code (refreshPlatformToken), never by provider text.
+export type RefreshOutcomeStatus = 'success' | 'failed' | 'failed_early' | 'requires_reconnect' | 'skipped';
 
 /**
  * Strip credential material out of a provider error before it is persisted.
@@ -204,7 +250,7 @@ export async function recordRefreshOutcome(
   accountId: string,
   status: RefreshOutcomeStatus,
   error: string | null,
-): Promise<void> {
+): Promise<boolean> {
   // A skip is an OBSERVATION, not an outcome: stamp only that the sweep looked.
   //
   // refresh_status is CHECK-constrained to
@@ -219,13 +265,16 @@ export async function recordRefreshOutcome(
   // token_expires_at already say which one it was.
   if (status === 'skipped') {
     try {
-      await ownedDbTable('social_accounts')
+      const { error: skipError } = await ownedDbTable('social_accounts')
         .update({ last_refresh_attempt_at: new Date().toISOString() })
         .eq('id', accountId);
+      if (skipError) throw new Error(skipError.message);
+      return true;
     } catch (err: any) {
-      console.warn('[tokenRefresh] failed to record refresh skip:', err?.message);
+      // An observation stamp only (never parks): logged, returned as not recorded.
+      console.warn('[tokenRefresh] failed to record refresh skip:', err instanceof Error ? err.name : 'unknown');
+      return false;
     }
-    return;
   }
   return recordRefreshOutcomeInner(accountId, status, error);
 }
@@ -306,9 +355,9 @@ const unreadableRetryStreaks = new Map<string, number>();
 
 async function recordRefreshOutcomeInner(
   accountId: string,
-  status: 'success' | 'failed' | 'requires_reconnect',
+  status: 'success' | 'failed' | 'failed_early' | 'requires_reconnect',
   error: string | null,
-): Promise<void> {
+): Promise<boolean> {
   // â”€â”€ Deterministic token-lifecycle state machine (PHASE EX3/EX5) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
   // Lifecycle columns added in supabase/migrations/20260517_x_token_lifecycle
   // _columns.sql. Writes are serialized per-account by the surrounding
@@ -320,6 +369,7 @@ async function recordRefreshOutcomeInner(
   //   failed + invalid_grant        -> PROVIDER_REAUTH_REQUIRED  (fatal: reauth)
   //   failed + invalid_client       -> REFRESH_FAILED_FATAL      (fatal: config)
   //   failed + other (net/5xx/...)  -> REFRESH_FAILED_RETRYABLE  (++retry_count)
+  //   failed_early (TH-01 F1)       -> REFRESH_FAILED_RETRYABLE  (retry_count untouched, like a timeout)
   //   retryable & retry_count>=CEIL -> PROVIDER_REAUTH_REQUIRED  (bounded retries)
   //
   // connection_state (existing enum: CONNECTED|TOKEN_EXPIRED|PROVIDER_REAUTH_
@@ -353,13 +403,14 @@ async function recordRefreshOutcomeInner(
       refreshStatus = 'REFRESH_FAILED_FATAL';   // app credentials wrong â€” operator alert
       connectionState = 'TOKEN_EXPIRED';
       unreadableRetryStreaks.delete(accountId);
-    } else if (isRefreshTimeoutText(error)) {
+    } else if (isRefreshTimeoutText(error) || status === 'failed_early') {
       // D2 policy (virality-e9, option B): the provider did not answer in time. That
       // says nothing about the token, so it is a retryable failure that does NOT
       // consume the reauth ceiling: refresh_retry_count is left exactly as stored
       // (not written) and the unreadable-counter streak is untouched. A 5xx still
       // takes the transient branch below and still counts. Checked AFTER both fatal
       // classes, and only on the exact constant (classified structurally upstream).
+      // TH-01 F1: 'failed_early' (days still left on the token) takes this branch too, keeping its real error text.
       refreshStatus = 'REFRESH_FAILED_RETRYABLE';
       connectionState = 'TOKEN_EXPIRED';
       retryCountKnown = false;
@@ -444,11 +495,69 @@ async function recordRefreshOutcomeInner(
       patch.is_active = false;
     }
 
-    await ownedDbTable('social_accounts').update(patch).eq('id', accountId);
+    let { error: writeError } = await ownedDbTable('social_accounts').update(patch).eq('id', accountId);
+    // G pass (a) round 2 NB-7: a lost SUCCESS record leaves the old refresh_retry_count, so the next transient
+    // failure counts on from it and can park a healthy account early. One immediate retry for success.
+    if (writeError && status === 'success') {
+      ({ error: writeError } = await ownedDbTable('social_accounts').update(patch).eq('id', accountId));
+    }
+    // G pass (a) NB-c: the returned error was never checked (a refused write looked recorded).
+    if (writeError) throw new Error(writeError.message || 'social_accounts update refused');
+    return true;
   } catch (err: any) {
-    // Non-fatal â€” telemetry write failure must not bubble up over the actual refresh result.
-    console.warn('[tokenRefresh] failed to record refresh outcome:', err?.message);
+    // NOT swallowed (G pass a NB-c): the refresh RESULT still reaches the caller (it is the truth about the token),
+    // but the lost bookkeeping is reported at error level with a stable marker and returned as false, so a caller
+    // that depends on the record (a park) can see it. Message only (the DB error can quote the row: name + text).
+    console.error('[tokenRefresh] REFRESH_OUTCOME_NOT_RECORDED', JSON.stringify({
+      account_id: accountId,
+      status,
+      would_park: patchWouldPark(status, error),
+      error: err instanceof Error ? err.name : 'unknown',
+    }));
+    return false;
   }
+}
+
+/** True when this outcome parks the account (the record matters most): reconnect required / invalid_grant. */
+function patchWouldPark(status: string, error: string | null): boolean {
+  return status === 'requires_reconnect' || (error ?? '').toLowerCase().includes('invalid_grant');
+}
+
+/**
+ * NB-2 (CT G review, 2026-12-08): the caller's `account` was read BEFORE the lock. X refresh tokens
+ * are single-use, so if another worker refreshed while this one waited for the lock, the token in
+ * hand is already spent: using it gets invalid_grant, which parks a healthy account. Inside the lock
+ * the token is re-read; if the other worker already refreshed it, that result is returned as is.
+ * A failed re-read is NOT "no token": it is a transient failure, never a reauth.
+ */
+async function doRefreshTwitterTokenLocked(
+  account: TwitterTokenRefreshInput
+): Promise<TwitterTokenRefreshResult> {
+  let current: TokenObject | null = null;
+  try {
+    current = await getToken(account.account_id);
+  } catch {
+    current = null;
+  }
+  if (!current) {
+    console.warn('[tokenRefresh] X token re-read inside the refresh lock failed; not refreshing with a possibly spent token',
+      JSON.stringify({ account_id: account.account_id }));
+    return { status: 'refresh_failed', parkable: false };
+  }
+  if (!isExpiredOrNearExpiry(current.expires_at ?? null)) {
+    return {
+      access_token: current.access_token,
+      refresh_token: current.refresh_token ?? null,
+      token_expires_at: current.expires_at ?? null,
+      status: 'still_valid',
+    };
+  }
+  return doRefreshTwitterTokenInner({
+    ...account,
+    access_token: current.access_token,
+    refresh_token: current.refresh_token ?? null,
+    token_expires_at: current.expires_at ?? null,
+  });
 }
 
 async function doRefreshTwitterTokenInner(
@@ -467,8 +576,8 @@ async function doRefreshTwitterTokenInner(
   }
 
   const credentials = await getOAuthCredentialsForPlatform('x');
-  const clientId = credentials?.client_id || config.X_CLIENT_ID;
-  const clientSecret = credentials?.client_secret || config.X_CLIENT_SECRET;
+  const clientId = credentials?.client_id; // B-3: no env fallback here (the resolver owns it; a disabled platform has none)
+  const clientSecret = credentials?.client_secret;
 
   if (!clientId || !clientSecret) {
     console.error('Twitter credentials not configured');
@@ -524,7 +633,43 @@ async function doRefreshTwitterTokenInner(
     // setToken persists to social_accounts AND mirrors to
     // community_ai_platform_tokens (see mirrorTokenToCommunityAi). Both tables
     // receive the freshly-rotated refresh_token in the same call.
-    await setToken(account.account_id, refreshed);
+    //
+    // X-1 / PL-207: X has ALREADY invalidated the old refresh_token at this point,
+    // so the rotated one exists only in this response. A failed write used to fall
+    // into the generic catch below ("failed"), leaving the dead token in the DB to be
+    // retried into invalid_grant. The write is retried; if it still fails the
+    // account is recorded honestly as needing a reconnect (the refresh chain is
+    // broken), never left looking refreshable with the old token.
+    if (!(await persistRotatedTokenWithRetry(account.account_id, refreshed))) {
+      // NB-c: every attempt reported a failure, but a commit whose response was lost is a STORED token. Re-read and
+      // compare before parking: stored -> success (never park a working account); unreadable -> a retryable
+      // failure (the next refresh re-reads inside the lock: the rotated token is still valid, or the old one fails
+      // invalid_grant and parks then); a different token stored -> the chain is broken, park as before.
+      const stored = await rotatedTokenIsStored(account.account_id, refreshed);
+      if (stored === true) {
+        console.warn('[tokenRefresh] rotated X token write reported failure but the row holds it (lost response)',
+          JSON.stringify({ account_id: account.account_id }));
+        await recordRefreshOutcome(account.account_id, 'success', null);
+        return {
+          access_token: refreshed.access_token,
+          refresh_token: refreshed.refresh_token ?? null,
+          token_expires_at: refreshed.expires_at ?? null,
+          status: 'refreshed',
+        };
+      }
+      if (stored === 'unknown') {
+        console.error('[tokenRefresh] rotated X token write failed and the row could not be re-read; not parking',
+          JSON.stringify({ account_id: account.account_id }));
+        await recordRefreshOutcome(account.account_id, 'failed', 'rotation_persist_unverified');
+        return { status: 'refresh_failed', parkable: false };
+      }
+      console.error(
+        '[tokenRefresh][CRITICAL] X rotated refresh_token could not be stored; reconnect required',
+        JSON.stringify({ account_id: account.account_id }),
+      );
+      await recordRefreshOutcome(account.account_id, 'requires_reconnect', 'rotation_persist_failed');
+      return { status: 'requires_reconnect' };
+    }
     await recordRefreshOutcome(account.account_id, 'success', null);
 
     return {
@@ -553,6 +698,38 @@ async function doRefreshTwitterTokenInner(
   }
 }
 
+/**
+ * G pass (a) round 3 N2: an X refresh whose 'refresh_failed' proves nothing about the credential (parkable:false: the
+ * in-lock re-read failed, or the rotated token's storage is unverified). The TokenObject-or-null API below cannot
+ * carry `parkable`, and null reads as "rejected" (callers park): it throws this instead, and callers DEFER.
+ */
+/**
+ * TH-01 F4: the provider DEFINITIVELY refused this token (it is invalid, revoked or expired) - no retry can succeed.
+ * Thrown by a refresher that can classify the refusal structurally; refreshPlatformToken records it as
+ * requires_reconnect, so the recorder writes PROVIDER_REAUTH_REQUIRED and parks the account in the same write.
+ * The message is already scrubbed of the token.
+ */
+export class RefreshReauthRequiredError extends Error {
+  readonly platform: string;
+
+  constructor(platform: string, message: string) {
+    super(message);
+    this.name = 'RefreshReauthRequiredError';
+    this.platform = platform;
+  }
+}
+
+/** Meta Graph error code 190: "Invalid OAuth 2.0 access token" (invalid, expired or revoked). Definite (TH-01 F4). */
+export const META_INVALID_TOKEN_CODE = 190;
+
+export class RefreshStateUnknownError extends Error {
+  readonly code = 'REFRESH_STATE_UNKNOWN';
+  constructor(readonly platform: string) {
+    super(`${platform} refresh state unknown (not a rejection)`);
+    this.name = 'RefreshStateUnknownError';
+  }
+}
+
 export async function refreshTwitterToken(
   socialAccountId: string,
   currentToken: TokenObject
@@ -564,6 +741,7 @@ export async function refreshTwitterToken(
     token_expires_at: new Date(0).toISOString(),
   });
 
+  if (result.status === 'refresh_failed' && result.parkable === false) throw new RefreshStateUnknownError('x');
   if (result.status !== 'refreshed' || !result.access_token) return null;
   return {
     access_token: result.access_token,
@@ -584,8 +762,8 @@ export async function refreshFacebookToken(
   currentToken: TokenObject
 ): Promise<TokenObject | null> {
   const credentials = await getOAuthCredentialsForPlatform('facebook');
-  const appId = credentials?.client_id || config.FACEBOOK_APP_ID || config.FACEBOOK_CLIENT_ID;
-  const appSecret = credentials?.client_secret || config.FACEBOOK_APP_SECRET || config.FACEBOOK_CLIENT_SECRET;
+  const appId = credentials?.client_id; // B-3: no env fallback here (the resolver owns it; a disabled platform has none)
+  const appSecret = credentials?.client_secret;
 
   if (!appId || !appSecret) {
     console.error('âŒ Facebook credentials not configured');
@@ -701,6 +879,71 @@ export async function refreshInstagramToken(
   return refreshFacebookToken(socialAccountId, currentToken);
 }
 
+/** TH-01 (CT 2026-12-12): the Threads token-refresh endpoint (developers.facebook.com/docs/threads/get-started/long-lived-tokens). */
+export const THREADS_REFRESH_URL = 'https://graph.threads.net/refresh_access_token';
+
+/**
+ * Refresh a Threads long-lived token (TH-01 defect 1).
+ *
+ * Threads tokens are NOT Facebook tokens: an fb_exchange_token call with the Facebook app's credentials can never
+ * renew one, so the token died at 60 days. Threads refreshes the long-lived ACCESS token itself
+ * (grant_type=th_refresh_token; the token must be at least 24 h old and unexpired). No app id or secret is part of
+ * the request, so no app OAuth config is read here (there is no config-unreadable path to raise).
+ *
+ * Token placement: the DOCUMENTED form (access_token as a query parameter; Meta documents no header form for this call,
+ * and a rejected header would fail every refresh). The URL is never logged; a provider error is reduced to
+ * describeProviderError with the token as a known secret, so it never reaches a log or the stored error.
+ * Outcomes, on the social-fix contract:
+ *   - timeout: noteRefreshFailure marks it, null is returned, the dispatcher records the timeout (never counts toward
+ *     the reauth ceiling);
+ *   - a provider answer that is not a usable token: THROWS with the scrubbed provider text, so the shared recorder
+ *     classifies terminal vs transient (never a silent null);
+ *   - the provider issued a token but storing it failed: the outcome is unknown -> RefreshStateUnknownError (callers
+ *     defer, never park).
+ */
+export async function refreshThreadsToken(
+  socialAccountId: string,
+  currentToken: TokenObject
+): Promise<TokenObject | null> {
+  if (!currentToken.access_token) {
+    throw new Error('Threads token refresh: no access token to refresh');
+  }
+  let data: { access_token?: unknown; expires_in?: unknown } | null;
+  try {
+    const response = await axios.get(THREADS_REFRESH_URL, {
+      timeout: OAUTH_REFRESH_TIMEOUT_MS,
+      params: { grant_type: 'th_refresh_token', access_token: currentToken.access_token },
+    });
+    data = response?.data ?? null;
+  } catch (error: unknown) {
+    noteRefreshFailure(socialAccountId, error); // D2: a timeout never counts toward the reauth ceiling
+    if (isRefreshTimeoutError(error)) return null;
+    // Only the scrubbed description (status, code, provider message) - never the axios config (url / params carry the token).
+    const detail = `Threads token refresh failed: ${JSON.stringify(describeProviderError(error, { secrets: [currentToken.access_token] }))}`;
+    // TH-01 F4: Meta answers an invalid / expired / revoked token with { error: { type: 'OAuthException', code: 190 } }.
+    // That is definite: no retry can renew it, so the recorder must see requires_reconnect, not a transient failure.
+    const metaCode = Number((error as { response?: { data?: { error?: { code?: unknown } } } } | null)?.response?.data?.error?.code);
+    if (metaCode === META_INVALID_TOKEN_CODE) throw new RefreshReauthRequiredError('threads', detail);
+    throw new Error(detail);
+  }
+  const accessToken = typeof data?.access_token === 'string' ? data.access_token : '';
+  const expiresIn = Number(data?.expires_in);
+  if (!accessToken || !Number.isFinite(expiresIn) || expiresIn <= 0) {
+    throw new Error('Threads token refresh failed: the response carried no usable token or expiry');
+  }
+  const newToken: TokenObject = {
+    access_token: accessToken,
+    expires_at: new Date(Date.now() + expiresIn * 1000).toISOString(),
+    token_type: 'Bearer',
+  };
+  try {
+    await setToken(socialAccountId, newToken);
+  } catch {
+    throw new RefreshStateUnknownError('threads');
+  }
+  return newToken;
+}
+
 /**
  * Refresh token for YouTube (Google OAuth)
  * 
@@ -716,8 +959,8 @@ export async function refreshYouTubeToken(
   }
 
   const credentials = await getOAuthCredentialsForPlatform('youtube');
-  const clientId = credentials?.client_id || process.env.YOUTUBE_CLIENT_ID;
-  const clientSecret = credentials?.client_secret || process.env.YOUTUBE_CLIENT_SECRET;
+  const clientId = credentials?.client_id; // B-3: no env fallback here (the resolver owns it; a disabled platform has none)
+  const clientSecret = credentials?.client_secret;
 
   if (!clientId || !clientSecret) {
     console.error('âŒ YouTube credentials not configured');

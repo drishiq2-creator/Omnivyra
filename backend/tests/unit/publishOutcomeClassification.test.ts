@@ -54,7 +54,7 @@ describe('classifyPublishAttempt', () => {
   const notCreated = [
     'MEDIA_WOULD_BE_STRIPPED', 'LINKEDIN_NO_USER_ID', 'LINKEDIN_MEDIA_FETCH_FAILED', 'LINKEDIN_VIDEO_PROCESSING_FAILED',
     'LINKEDIN_UNAUTHORIZED', 'LINKEDIN_FORBIDDEN', 'LINKEDIN_VALIDATION', 'LINKEDIN_RATE_LIMIT', 'LINKEDIN_VERSION_EXPIRED',
-    'TWITTER_UNAUTHORIZED', 'TWITTER_VALIDATION_ERROR', 'TWITTER_RATE_LIMIT',
+    'TWITTER_UNAUTHORIZED', 'TWITTER_VALIDATION_ERROR', 'TWITTER_RATE_LIMIT', 'X_CREDITS_EXHAUSTED', 'TWITTER_FORBIDDEN',
     'FACEBOOK_NO_PAGE_TARGET', 'FACEBOOK_UNAUTHORIZED', 'FACEBOOK_PERMISSION_DENIED', 'FACEBOOK_VALIDATION_ERROR', 'FACEBOOK_RATE_LIMIT',
     'INSTAGRAM_UNAUTHORIZED', 'INSTAGRAM_VALIDATION_ERROR', 'INSTAGRAM_RATE_LIMIT',
     'YOUTUBE_NO_TITLE', 'YOUTUBE_QUOTA_EXCEEDED', 'YOUTUBE_RATE_LIMIT', 'YOUTUBE_VALIDATION_ERROR', 'API_NOT_AVAILABLE',
@@ -145,6 +145,29 @@ describe("publishToPlatform — 'not_sent' evidence", () => {
     mockValidate.mockReturnValue({ ok: false, code: 'MEDIA_REQUIRED', message: 'needs media', platform: 'linkedin', capability: 'x' });
     const r = await publishToPlatform('sp-1', 'acct-1');
     expect(r.error).toMatchObject({ code: 'MEDIA_REQUIRED', delivery: 'not_sent' });
+  });
+
+  it('G-04: a story or a poll is refused before sending (never a silent feed/text post)', async () => {
+    for (const content_type of ['story', 'poll', 'Story']) {
+      mockGetScheduledPost.mockResolvedValue({ ...post, content_type });
+      const r = await publishToPlatform('sp-1', 'acct-1');
+      expect(r.error).toMatchObject({ code: 'FORMAT_NOT_PUBLISHABLE', retryable: false, delivery: 'not_sent' });
+      expect(mockPublishToLinkedIn).not.toHaveBeenCalled();
+    }
+    // CONTROL: an ordinary post still reaches the adapter.
+    mockGetScheduledPost.mockResolvedValue(post);
+    mockPublishToLinkedIn.mockResolvedValue({ success: true, platform_post_id: 'urn:1' });
+    expect((await publishToPlatform('sp-1', 'acct-1')).success).toBe(true);
+  });
+
+  it('G-08: a platform with no publish adapter (reddit, threads) is a definite not_sent refusal, never ambiguous', async () => {
+    for (const platform of ['reddit', 'threads']) {
+      mockGetScheduledPost.mockResolvedValue({ ...post, platform });
+      mockGetSocialAccount.mockResolvedValue({ id: 'acct-1', platform, user_id: 'u-1' });
+      const r = await publishToPlatform('sp-1', 'acct-1');
+      expect(r.error).toMatchObject({ code: 'PLATFORM_PUBLISH_UNSUPPORTED', retryable: false, delivery: 'not_sent' });
+      expect(classifyPublishAttempt(r)).toBe('not_created');
+    }
   });
 
   it('a throw that escapes the platform adapter (after dispatch) carries no not_sent — ambiguous', async () => {

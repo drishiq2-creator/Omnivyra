@@ -576,6 +576,11 @@
       "kind": "public",
       "reason": "IndexNow ownership file for search engines (Search Engine Content contract): returns the public IndexNow key only for its exact name and only when INDEXNOW_PUBLISH_KEY_FILE=true; otherwise 404. No tenant data."
     },
+    "pages/api/instagram/webhook.ts": {
+      "kind": "webhook-signature",
+      "verifier": "verifyHubSignature256",
+      "reason": "Instagram webhook (Meta): GET handshake compares hub.verify_token (INSTAGRAM_WEBHOOK_VERIFY_TOKEN) in constant time, fail-closed when unset; POST refuses a missing/malformed X-Hub-Signature-256 before reading the body, then requires an HMAC-SHA256 over the raw body with the ONE Facebook app secret from the OAuth credential resolver (401 when unset or wrong, 503 when the lookup fails). Tenant comes only from Omnivyra's own social_accounts + scheduled_posts binding; it only enqueues targeted ingestion of the owner's own published posts."
+    },
     "pages/api/internal/metrics.ts": {
       "kind": "machine-secret",
       "reason": "Scheduler/worker endpoint authenticated by the INTERNAL_METRICS_SECRET shared secret; fails closed (401/403/503) when the secret is unset or wrong. Not a user-facing route.",
@@ -628,6 +633,20 @@
       "kind": "identity-scoped",
       "reason": "List owner is forced to the caller's own user_id for non-admins; campaign_id only narrows further.",
       "evidence": "resolveListOwnerId\\(caller, user_id\\)"
+    },
+    "pages/api/meta/data-deletion-status.ts": {
+      "kind": "public",
+      "reason": "Meta data-deletion status page (G-05): shows only whether a confirmation code verifies (HMAC under the Facebook app secret); no lookup, no personal data, no writes."
+    },
+    "pages/api/meta/data-deletion.ts": {
+      "kind": "webhook-signature",
+      "verifier": "parseMetaSignedRequest",
+      "reason": "Meta Data Deletion callback (G-05): Meta signed_request verified with HMAC-SHA256 under the ONE Facebook app secret from the OAuth credential resolver, constant time, fail closed (401 unset/invalid, 503 lookup failure) before any read or write; the subject is the verified Facebook user id only."
+    },
+    "pages/api/meta/deauthorize.ts": {
+      "kind": "webhook-signature",
+      "verifier": "parseMetaSignedRequest",
+      "reason": "Meta Deauthorize callback (G-05): Meta signed_request verified with HMAC-SHA256 under the ONE Facebook app secret from the OAuth credential resolver, constant time, fail closed (401 unset/invalid, 503 lookup failure) before any read or write; parks only the verified Facebook user's connections."
     },
     "pages/api/notifications.ts": {
       "kind": "identity-scoped",
@@ -825,6 +844,11 @@
       "reason": "Public website event ingestion for customer sites; domain-enforced and rate-limited.",
       "writes": true
     },
+    "pages/api/x/webhook.ts": {
+      "kind": "webhook-signature",
+      "verifier": "verifyXWebhookSignature",
+      "reason": "X webhook (X closure): GET CRC answers HMAC-SHA256(crc_token) keyed with the app OAuth 2.0 client secret from the one OAuth credential resolver (401 unset, 503 lookup failure); POST refuses a missing/malformed X-Twitter-Webhooks-Signature-OAuth2 before reading the body, then verifies HMAC-SHA256 over the raw body in constant time. Tenant comes only from Omnivyra social_accounts (connected, company-bound X accounts); it only enqueues targeted reads for those accounts."
+    },
     "pages/api/website/lead-capture.ts": {
       "kind": "public",
       "reason": "Public lead-capture submission from customer websites; tenant resolved from the registered integration, protected by leadCaptureProtection."
@@ -998,8 +1022,7 @@
           "db-write .update() backend/auth/tokenStore.ts",
           "db-write .upsert() backend/services/engagementIngestionService.ts",
           "db-write .insert() backend/services/engagementEvaluationService.ts",
-          "db-write .insert() backend/services/communityAiOmnivyraService.ts",
-          "external-call fetch() pages/api/social/comments.ts"
+          "db-write .insert() backend/services/communityAiOmnivyraService.ts"
         ],
         "effectsBeyondDepth": [
           { "effect": "db-write .insert() backend/services/communityAiAutoRuleService.ts", "depth": 4, "reason": "ingestComments -> evaluatePostEngagement -> evaluateEngagement -> evaluateAutoRules: the auto-rule insert, same ingestion path behind authorizeSocialAccount (7c F2, 2026-11-20)." },
