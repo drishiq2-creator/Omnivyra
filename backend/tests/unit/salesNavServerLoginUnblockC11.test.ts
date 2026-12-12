@@ -59,6 +59,9 @@ describe('C11: the narrow un-block', () => {
       'backend/services/rpaWorker/rpaPlaywrightRunner.ts',
       'backend/services/rpaWorker/rpaSessionImporter.ts',
       'backend/services/rpaWorker/tenantSessionEligibility.ts',
+      // SN decision F (SN-82 OK 12-11): imports revokeRpaSession + storedEnvelopePurpose only - it never seals or saves
+      // (pin :33) and never writes rpa_sessions directly (pin :69); it reads active rows and wipes via revokeRpaSession
+      'backend/services/salesNav/agreementWithdrawalRevoke.ts',
       'backend/services/workerDispatch/salesNavReaderSessionPort.ts',
       'backend/workers/remoteLoginWiring.ts',
       'pages/api/rpa/auth/callback.ts',

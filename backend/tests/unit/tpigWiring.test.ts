@@ -22,9 +22,10 @@ describe('TPIG wiring', () => {
     __resetPostCommitHooksForTests();
     registerSignedDocumentUrlProvider(null);
     wireTpig();
-    expect(registeredPostCommitSlots()).toEqual(['document_render', 'resolve_pending_request', 'acceptance_email', 'withdrawal_email']);
+    expect(registeredPostCommitSlots()).toEqual(['document_render', 'resolve_pending_request', 'acceptance_email', 'withdrawal_email', 'withdrawal_revoke_salesnav']);
     expect(acceptPostCommitHooks(actor).map((h) => h.name)).toEqual(['document_render', 'resolve_pending_request', 'acceptance_email']);
-    expect(withdrawPostCommitHooks(actor).map((h) => h.name)).toEqual(['withdrawal_email']);
+    // SN decision F: the Sales Navigator revoke runs AFTER the withdrawal notice is queued
+    expect(withdrawPostCommitHooks(actor).map((h) => h.name)).toEqual(['withdrawal_email', 'withdrawal_revoke_salesnav']);
     expect(typeof getSignedDocumentUrlProvider()).toBe('function');
   });
 
