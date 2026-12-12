@@ -378,7 +378,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     // it is ever present, is the fallback. The connect never fails because of this read.
     const permissionsRead = await fetchMetaGrantedScopes(accessToken);
     const exchangeScopes = normaliseScopes(longLivedData.scope ?? tokenData.scope, 'comma');
-    const grantedFacebookScopes = permissionsRead.ok ? permissionsRead.scopes : exchangeScopes;
+    // `=== true` / `=== false`, not truthiness: with strict:false the union only narrows on an explicit literal check
+    const grantedFacebookScopes = permissionsRead.ok === true ? permissionsRead.scopes : exchangeScopes;
     if (grantedFacebookScopes.length > 0) {
       await persistGrantedScopes({
         socialAccountId: accountId,
@@ -387,7 +388,7 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       });
     } else {
       console.warn('[facebook-callback] granted scopes not recorded: permissions read failed and the exchange carried none', {
-        reason: permissionsRead.ok ? 'empty' : permissionsRead.reason,
+        reason: permissionsRead.ok === false ? permissionsRead.reason : 'empty',
       });
     }
 
