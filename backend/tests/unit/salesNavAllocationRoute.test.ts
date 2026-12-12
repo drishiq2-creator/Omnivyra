@@ -237,6 +237,24 @@ describe('G review Q2: the LinkedIn member id never reaches a Company Admin', ()
     expect(unknown._status).toBe(404);
     expect(acct(e.db)).toMatchObject({ daily_allocation: 99 });
   });
+  it('G F4: an invalid "suspended" beside a valid allocation -> 400 INVALID and NOTHING written (both fields checked before any write)', async () => {
+    const e = await env({ [ORG]: 'COMPANY_ADMIN' });
+    const r = await postRaw(e.deps, { accountKey: KEY1(), dailyAllocation: 25, suspended: 'yes' }, { companyId: ORG });
+    expect([r._status, r._json]).toEqual([400, { error: 'INVALID' }]);
+    expect(acct(e.db)).toBeUndefined();
+    // CONTROL: both valid -> both written
+    const ok = await postRaw(e.deps, { accountKey: KEY1(), dailyAllocation: 25, suspended: true }, { companyId: ORG });
+    expect(ok._status).toBe(200);
+    expect(acct(e.db)).toMatchObject({ daily_allocation: 25, suspended: true });
+  });
+  it('G F8: a non-canonical STORED id is keyed by its canonical id on GET (the key POST maps)', async () => {
+    const e = await env({ [ORG]: 'COMPANY_ADMIN' });
+    const RAW = 'ACoAAAallocTest00042';
+    await e.db.table('salesnav_member_owner').insert({ member_id: `urn:li:fsd_profile:${RAW}`, organization_id: ORG });
+    const keys = (await get(e.deps))._json.accounts.map((a: any) => a.accountKey);
+    expect(keys).toContain(accountKeyFor(ORG, RAW));
+    expect(keys).not.toContain(accountKeyFor(ORG, `urn:li:fsd_profile:${RAW}`));
+  });
   it('the POST answer carries no member id either', async () => {
     const e = await env({ [ORG]: 'COMPANY_ADMIN' });
     const r = await postRaw(e.deps, { accountKey: KEY1(), suspended: true }, { companyId: ORG });

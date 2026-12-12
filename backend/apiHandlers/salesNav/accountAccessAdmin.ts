@@ -6,7 +6,7 @@ import { recordAuditEvent } from '../../services/auditEventService';
 import { answerKind } from '../../services/salesNav/store';
 import { canonicalMemberId, type SalesNavGateDecision } from '../../services/salesNav/contract';
 import { salesNavAgreementOutcome } from '../../services/salesNav/gate';
-import { accountRefFor, isAccountKey, memberForAccountKey } from '../../services/salesNav/accountKey';
+import { isAccountKey, memberForAccountKey, storedAccountRef } from '../../services/salesNav/accountKey';
 import { resolveAuditCompany } from '../../services/salesNav/memberCooldown';
 import { checkRateLimit, type RateLimitConfig } from '../../../lib/auth/rateLimit';
 
@@ -58,10 +58,8 @@ export const USABLE_CONCURRENCY = 5;
 export const OWNED_LOOKUP_LIMIT = 5000;
 
 /** Walk gap 4: an account for an answer - key + label, never the member id. */
-const accountOf = (org: string, raw: unknown): { accountKey: string; label: string } | null => {
-  const m = canonicalMemberId(raw);
-  return m ? accountRefFor(org, m) : null;
-};
+const accountOf = (org: string, raw: unknown): { accountKey: string; label: string } | null =>
+  (canonicalMemberId(raw) ? storedAccountRef(org, raw as string) : null);
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TRANSPORTS = new Set(['extension', 'rpa']);
@@ -312,8 +310,9 @@ export async function accountAccessGrantsHandler(req: NextApiRequest, res: NextA
   if (agreement === 'unavailable') return res.status(409).json({ error: 'AGREEMENT_UNAVAILABLE' });
   const table = deps.table ?? ownedDbTable;
   const ownedRows = await readRows(() => table('salesnav_member_owner').select('member_id')
-    .eq('organization_id', ctx.org).order('member_id', { ascending: true }).limit(OWNED_LOOKUP_LIMIT));
-  if (!ownedRows) return res.status(503).json({ error: 'STORE_UNREADABLE' });
+    .eq('organization_id', ctx.org).order('member_id', { ascending: true }).limit(OWNED_LOOKUP_LIMIT + 1));
+  // G F9: more rows than the limit = a partial list, which cannot say "not owned" -> unreadable
+  if (!ownedRows || ownedRows.length > OWNED_LOOKUP_LIMIT) return res.status(503).json({ error: 'STORE_UNREADABLE' });
   const member = memberForAccountKey(ctx.org, ctx.body.accountKey, ownedRows.map((o) => o.member_id));
   if (!member) return res.status(404).json({ error: 'MEMBER_NOT_OWNED' });
   const r = await callRpc(ctx, 'create_salesnav_usage_grant', { p_organization_id: ctx.org, p_member_id: member, p_grantee_user_id: grantee, p_granted_by: ctx.caller });
@@ -351,7 +350,9 @@ export async function accountAccessGrantRevokeHandler(req: NextApiRequest, res: 
   const grantRows = await readRows(() => table('salesnav_account_usage_grants').select('member_id')
     .eq('organization_id', ctx.org).eq('id', grantId).limit(1));
   if (!grantRows) return res.status(503).json({ error: 'STORE_UNREADABLE' });
-  const member = canonicalMemberId(grantRows[0]?.member_id);
+  // G F8: the id AS STORED (the RPC matches its own row); only no row is "not found"
+  const storedMember = grantRows[0]?.member_id;
+  const member = typeof storedMember === 'string' && storedMember.trim() ? storedMember : null;
   if (!member) return res.status(404).json({ error: 'GRANT_NOT_FOUND' });
   const r = await callRpc(ctx, 'revoke_salesnav_usage_grants', {
     p_organization_id: ctx.org, p_member_id: member, p_owner_user_id: null, p_grant_id: grantId, p_actor: ctx.caller, p_reason: 'admin_revoked',

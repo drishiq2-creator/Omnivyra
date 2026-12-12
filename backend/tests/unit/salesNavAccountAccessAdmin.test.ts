@@ -577,3 +577,50 @@ describe('grant parity: POST grants refuses before any write unless the SN agree
     expect([r.statusCode, r.body]).toEqual([200, { revoked: 1 }]);
   });
 });
+
+// ---- G re-check (de2a75cf5) ------------------------------------------------------------------------------------------
+describe('G F6: the key is bound to THIS company - a key made for another company never reaches this company\'s own account', () => {
+  it('POST grants: M is ORG\'s; accountKeyFor(ORG_B, M) against ORG -> 404 MEMBER_NOT_OWNED, no RPC (CONTROL: accountKeyFor(ORG, M) -> 200)', async () => {
+    expect(db.owners.some((o) => o.member_id === M && o.organization_id === ORG)).toBe(true);           // M IS this company's
+    const foreign = await call(accountAccessGrantsHandler, A, 'POST', { accountKey: accountKeyFor(ORG_B, M), granteeUserId: EMP });
+    expect([foreign.statusCode, foreign.body]).toEqual([404, { error: 'MEMBER_NOT_OWNED' }]);
+    expect(rpcCalls).toEqual([]);
+    expect(db.grants).toHaveLength(0);
+    const own = await call(accountAccessGrantsHandler, A, 'POST', { accountKey: accountKeyFor(ORG, M), granteeUserId: EMP });
+    expect([own.statusCode, own.body]).toEqual([200, { outcome: 'created' }]);
+  });
+});
+
+describe('G F8: a non-canonical STORED id (urn:li:fsd_profile:<id>) is keyed by its canonical id and reaches the database as stored', () => {
+  const STORED = `urn:li:fsd_profile:${M}`;
+  beforeEach(() => { db.owners = [{ member_id: STORED, organization_id: ORG }]; });
+  it('GET grants accounts: the key is the canonical one (the same key POST maps)', async () => {
+    const r = await call(accountAccessGrantsHandler, A, 'GET');
+    expect(r.body.accounts).toEqual([{ accountKey: accountKeyFor(ORG, M), label: 'LinkedIn account ending 0001' }]);
+  });
+  it('POST grants by that key: the RPC gets the STORED id (the 080 owner check matches the row) -> created, never a false 404', async () => {
+    const r = await call(accountAccessGrantsHandler, A, 'POST', { accountKey: accountKeyFor(ORG, M), granteeUserId: EMP });
+    expect([r.statusCode, r.body]).toEqual([200, { outcome: 'created' }]);
+    expect(rpcCalls).toEqual([expect.objectContaining({ fn: 'create_salesnav_usage_grant', p_member_id: STORED })]);
+  });
+  it('POST grants/revoke: the grant row\'s STORED id reaches the RPC (revoked 1, never a false "nothing to revoke" / 404)', async () => {
+    db.grants.push({ id: G1, organization_id: ORG, member_id: STORED, grantee_user_id: EMP, owner_user_id: null, revoked_at: null });
+    const r = await call(accountAccessGrantRevokeHandler, A, 'POST', { grantId: G1 });
+    expect([r.statusCode, r.body]).toEqual([200, { revoked: 1 }]);
+    expect(rpcCalls).toEqual([expect.objectContaining({ fn: 'revoke_salesnav_usage_grants', p_member_id: STORED })]);
+  });
+});
+
+describe('G F9: a TRUNCATED owned-accounts read is unreadable (503), never "not owned" (404)', () => {
+  it('more rows than the lookup limit -> 503 STORE_UNREADABLE, no RPC', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { OWNED_LOOKUP_LIMIT } = require('../../apiHandlers/salesNav/accountAccessAdmin');
+    const many = Array.from({ length: OWNED_LOOKUP_LIMIT + 1 }, (_x, i) => ({ member_id: `ACoAAAbulk${String(i).padStart(10, '0')}` }));
+    tableOverride = (name) => (name === 'salesnav_member_owner'
+      ? { select: () => ({ eq: () => ({ order: () => ({ limit: async (n: number) => ({ data: many.slice(0, n), error: null, status: 200 }) }) }) }) }
+      : undefined);
+    const r = await call(accountAccessGrantsHandler, A, 'POST', { accountKey: KM, granteeUserId: EMP });
+    expect([r.statusCode, r.body]).toEqual([503, { error: 'STORE_UNREADABLE' }]);
+    expect(rpcCalls).toEqual([]);
+  });
+});

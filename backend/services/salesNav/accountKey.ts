@@ -25,12 +25,22 @@ export const accountRefFor = (companyId: string, memberId: string): { accountKey
 /** True when `v` has the account key's shape (it says nothing about ownership). */
 export const isAccountKey = (v: unknown): v is string => typeof v === 'string' && ACCOUNT_KEY_RE.test(v);
 
-/** The member id among THIS company's `memberIds` whose key is `key`; null when none (not owned / unknown key). */
+/**
+ * The key and label of a STORED member id: built from its canonical form (G F8 on de2a75cf5), so the key GET shows is the
+ * key a write maps back - a stored 'urn:li:fsd_profile:<id>' and '<id>' are the same account.
+ */
+export const storedAccountRef = (companyId: string, stored: string): { accountKey: string; label: string } =>
+  accountRefFor(companyId, canonicalMemberId(stored) ?? stored);
+
+/**
+ * The member id AS STORED among THIS company's `memberIds` whose (canonical) key is `key`; null when none (not owned /
+ * unknown key). G F8: the stored value is returned so the database functions match their own rows.
+ */
 export function memberForAccountKey(companyId: string, key: string, memberIds: Iterable<unknown>): string | null {
   if (!isAccountKey(key)) return null;
   for (const raw of memberIds) {
     const m = canonicalMemberId(raw);
-    if (m && accountKeyFor(companyId, m) === key) return m;
+    if (m && accountKeyFor(companyId, m) === key) return raw as string;
   }
   return null;
 }

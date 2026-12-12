@@ -20,7 +20,7 @@ function printConfig(extra: Record<string, string> = {}) {
   const env: Record<string, string> = {};
   for (const [k, v] of Object.entries(process.env)) {
     if (v === undefined) continue;
-    if (/^(DATABASE_URL|SUPABASE_DB_URL|SUPABASE_URL|PGHOST|PGPASSWORD|W6_DB_URL|NEXT_PUBLIC_SUPABASE_URL|SUPABASE_SERVICE_ROLE_KEY|SN_ACCEPT_.*)$/.test(k)) continue;
+    if (/^(DATABASE_URL|SUPABASE_DB_URL|SUPABASE_URL|PGHOST|PGPASSWORD|W6_DB_URL|NEXT_PUBLIC_SUPABASE_URL|SUPABASE_SERVICE_ROLE_KEY|SUPABASE_SECRET_KEY|NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY|SN_ACCEPT_.*)$/.test(k)) continue;
     env[k] = v;
   }
   const pathKey = Object.keys(env).find((k) => k.toUpperCase() === 'PATH') ?? 'PATH';
@@ -56,6 +56,14 @@ describe('run-synthetic-acceptance.sh outputs', () => {
     expect(r.stderr).toContain('refusing to run with PGHOST set');
     expect(r.cfg.REPORT).toBeUndefined();
   });
+  // G F11 (de2a75cf5): all four real Supabase values are refused (the runner then exports only unroutable placeholders)
+  it.each(['SUPABASE_URL', 'SUPABASE_SECRET_KEY', 'NEXT_PUBLIC_SUPABASE_URL', 'NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY'])(
+    'a real %s in the shell is refused before anything is printed', (name) => {
+      const r = printConfig({ [name]: 'real-looking-value' });
+      expect(r.status).not.toBe(0);
+      expect(r.stderr).toContain(`refusing to run with ${name} set`);
+      expect(r.cfg.REPORT).toBeUndefined();
+    });
 });
 
 // G finding 4 (review of 8bb492c23): the runner rm -rf's $OUT at start. An explicit SN_ACCEPT_OUT that already exists, or

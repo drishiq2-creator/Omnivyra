@@ -27,14 +27,20 @@ TPIG_ACCEPTANCE_ENABLED stays OFF and the pricing hold stands. No migration, fla
 - **API contract changes** (Company Admin routes only):
   - `/api/salesnav/seat-attestation`:
     - GET `members[]` returns `accountKey` and `label` instead of `memberId`;
-    - POST takes `accountKey`; a raw `memberId` is refused with 400 `ACCOUNT_KEY_REQUIRED`.
+    - POST takes `accountKey`. A raw `memberId`, or no / a malformed key, is 400 `ACCOUNT_KEY_REQUIRED` (this replaces 400 `INVALID_MEMBER`). A key that is not one of this company's accounts is 404 `NOT_OWNED`. If the company's accounts cannot be read, the answer is 503 `UNREADABLE`.
   - `/api/salesnav/admin/invitations` GET:
     - `redeemed_account: { accountKey, label } | null` replaces `redeemed_member_id`;
     - `limits: { defaultHours, maxHours }` is added.
   - `/api/salesnav/admin/grants`:
     - GET returns `grants[].accountKey` and `label` instead of `member_id`, and `accounts` as `[{ accountKey, label }]`;
-    - POST takes `accountKey`.
-  - `/api/salesnav/admin/grants/revoke` takes `{ grantId }` only. The account comes from the grant row; an unknown grant returns 404 `GRANT_NOT_FOUND`.
+    - POST takes `accountKey`. A raw `memberId`, or no / a malformed key, is 400 `ACCOUNT_KEY_REQUIRED` (this replaces 400 `MEMBER_ID_INVALID`). A key that is not one of this company's accounts is 404 `MEMBER_NOT_OWNED`. If the company's accounts cannot be read, or the list is truncated, the answer is 503 `STORE_UNREADABLE`. The agreement check comes before all of these (see grant parity below).
+  - `/api/salesnav/admin/grants/revoke` takes `{ grantId }` only:
+    - the account comes from the grant row, in this company;
+    - an unknown grant, or another company's, returns 404 `GRANT_NOT_FOUND`;
+    - a raw `memberId` in the body is 400 `ACCOUNT_KEY_REQUIRED`;
+    - if the grant cannot be read, the answer is 503 `STORE_UNREADABLE`.
+  - Keys are built from the canonical member id, so a stored `urn:li:fsd_profile:<id>` and `<id>` are the same account. The database functions still receive the id exactly as stored.
+  - Allocation POST checks both `dailyAllocation` and `suspended` before any write.
 - **Unchanged:** the Super Admin seat-evidence surface keeps member ids.
 
 ### A usage grant needs the accepted agreement (grant parity)
@@ -48,7 +54,7 @@ TPIG_ACCEPTANCE_ENABLED stays OFF and the pricing hold stands. No migration, fla
 - **Agreement accept / withdraw / request.** "We could not verify your membership" and "We couldn't check your company's current acceptance" now show. Previously both read as "couldn't confirm".
 - **A Super Admin on a company's settings page** sees who attests seats instead of "The team seats could not be read".
 - **Server values shown.** The attestation term, the invitation lifetime and the allocation input maximum (the policy max capped by the entitlement) now come from the server.
-- **Allocation errors.** Every allocation error has its own words. A definite refusal never reads as "could not be confirmed".
+- **Allocation errors.** On the accounts panel (the one the settings page mounts), every allocation error has its own words, and a definite refusal never reads as "could not be confirmed". The unused `SalesNavAllocationPanel` default export (PL-277) keeps its old error text.
 - **Team seats wording.** A seat attested under an earlier acceptance now says "renew it" once the company has accepted again, instead of "accept the agreement" (G A-1).
 
 ## Known and accepted
@@ -58,4 +64,5 @@ TPIG_ACCEPTANCE_ENABLED stays OFF and the pricing hold stands. No migration, fla
   - That is fine at today's team sizes. If Team seats load times grow with team size, read the decision once and reuse it.
 - **PL-279: the Chrome extension's bind messages** lack text for `AGREEMENT_REQUIRED`, `AGREEMENT_UNAVAILABLE`, `AGREEMENT_UNREADABLE` and `BIND_AGREEMENT_REQUIRED`. They arrive with the next extension RC; until then the extension shows its generic bind error.
 - **PL-281: one Company Admin surface still shows member ids.** UnboundMembersPanel ("release an unbound account") and `POST /api/salesnav/members/release` still show and take the LinkedIn member id. The fix is the same key + label scheme. It is a write path, and this batch does not change it.
+- **PL-284: the account key is an unkeyed hash.** Someone who already knows a LinkedIn member id and the company id could confirm a key. Moving to an HMAC would change every key, including the allocation route's, so it is registered for later.
 - **PL-276 / PL-277:** the Company Admin checklist steps (design) and removing the unused allocation panel export are registered, not in this batch.

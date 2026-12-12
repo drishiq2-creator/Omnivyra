@@ -37,7 +37,7 @@ import {
   listSeatEligibility, readCentralPolicy, readCompanyEntitlement, setAccountAllocation, setAccountSuspended,
 } from '../../services/salesNav/allowancePolicy';
 import { canonicalMemberId } from '../../services/salesNav/contract';
-import { accountKeyFor, accountLabelFor } from '../../services/salesNav/accountKey';
+import { accountKeyFor, storedAccountRef } from '../../services/salesNav/accountKey';
 import { type SalesNavStoreDeps } from '../../services/salesNav/store';
 import { ALLOWANCE_CURRENCY_LAPSED, ALLOWANCE_NEWER_ACCEPTANCE_LIVE, ALLOWANCE_WORDING_CHANGED, allowanceForDisplay } from '../../services/salesNav/allowanceDisplay';
 import type { MemberSubscriptionEligibilityPort } from '../../services/salesNav/accountEligibilityGate';
@@ -82,7 +82,6 @@ async function readOwners(org: string, store: SalesNavStoreDeps): Promise<Array<
 
 /** G review Q2: the opaque, per-company account key (never the LinkedIn member id) - services/salesNav/accountKey.ts. */
 export { accountKeyFor };
-const labelFor = accountLabelFor;
 
 async function readAll(org: string, store: SalesNavStoreDeps, subscription?: MemberSubscriptionEligibilityPort) {
   const members = await listSeatEligibility(org, store);
@@ -114,7 +113,8 @@ async function readAll(org: string, store: SalesNavStoreDeps, subscription?: Mem
     if (s !== 'unreadable') { cap = s.companyAllowance; companyUsed = s.companyConsumed; }
     accounts.push({
       // the evidence reference is the Super Admin's; a Company Admin sees the state only - and never the member id
-      accountKey: accountKeyFor(org, m.memberId), label: labelFor(m.memberId), state: m.state, dailyAllocation: m.dailyAllocation, suspended: m.suspended,
+      // G F8: the canonical key
+      ...storedAccountRef(org, m.memberId), state: m.state, dailyAllocation: m.dailyAllocation, suspended: m.suspended,
       allowance: s === 'unreadable' ? null : s.memberAllowance, usedToday: s === 'unreadable' ? null : s.memberConsumed,
       refusal: s === 'unreadable' ? null : s.refusal,
       ownerUserIds: owners === null ? null : Array.from(new Set(owners.filter((o) => o.memberId === m.memberId).map((o) => o.userId))),
@@ -174,6 +174,9 @@ export async function allocationHandler(req: NextApiRequest, res: NextApiRespons
   const hasAllocation = Object.prototype.hasOwnProperty.call(body, 'dailyAllocation');
   const hasSuspended = Object.prototype.hasOwnProperty.call(body, 'suspended');
   if (!hasAllocation && !hasSuspended) return res.status(400).json({ error: 'INVALID' });
+  // G F4 (de2a75cf5): BOTH fields are checked before ANY write - a valid allocation is never committed and then answered
+  // 400 for a bad `suspended` ("nothing was changed" must be true)
+  if (hasSuspended && typeof body.suspended !== 'boolean') return res.status(400).json({ error: 'INVALID' });
 
   if (hasAllocation) {
     const v = body.dailyAllocation;

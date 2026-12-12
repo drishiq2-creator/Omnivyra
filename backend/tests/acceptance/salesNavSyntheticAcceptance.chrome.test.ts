@@ -169,6 +169,13 @@ async function extCall(handler: (req: any, res: any, d: SalesNavExtensionDeps) =
   await handler(c.req, c.res, extDeps(userId, orgId));
   return { status: c.res._status as number, body: c.res._json as any };
 }
+/**
+ * CT 2026-12-12 (acceptance run on de2a75cf5): a bind answer is asserted WITH its body, so a failure shows the code the
+ * route sent - never only "409".
+ */
+function expectAnswer(r: { status: number; body: unknown }, status: number, code?: string) {
+  expect({ status: r.status, body: r.body }).toMatchObject(code ? { status, body: { error: code } } : { status });
+}
 async function allowance(userId: string, orgId = ids.ORG) {
   const s = await extCall(statusHandler, userId, {}, {}, orgId);
   return { cap: s.body?.cap, remaining_today: s.body?.remaining_today, member_remaining_today: s.body?.member_remaining_today, company_cap: s.body?.company_cap, allowance_refusal: s.body?.allowance_refusal ?? null };
@@ -325,6 +332,7 @@ describePg('SN synthetic acceptance - CHROME EXTENSION engine (synthetic data, n
     paired = true;
     const bound = await extCall(bindHandler, ids.USER, { memberId: urnOf(ids.M_EXT) });
     ev.check('3 Eligibility', 'extension binds the attested member (POST /api/salesnav/bind)', 200, bound.status);
+    expectAnswer(bound, 200);
     // SN switch-on P2 commit 2 (CT D1): POST /ack is RETIRED - 410 for the member AND the Company Admin; nothing recorded
     const ledgerBefore = mockTpig.tables.consent_records.length;
     mockActor.user = ids.USER;
@@ -416,7 +424,7 @@ describePg('SN synthetic acceptance - CHROME EXTENSION engine (synthetic data, n
     ev.check('3 Allocation', 'CONTROL: resumed account: allowance back to the policy default 150', 150, (await allowance(ids.USER)).cap);
 
     // a FREE account: owned by the company, bound by its user, NO seat evidence
-    expect((await extCall(bindHandler, ids.USER_FREE, { memberId: urnOf(ids.M_FREE) })).status).toBe(200);
+    expectAnswer(await extCall(bindHandler, ids.USER_FREE, { memberId: urnOf(ids.M_FREE) }), 200);
     const free = await allowance(ids.USER_FREE);
     ev.check('3 Eligibility', 'free account (no seat evidence): allowance', 0, free.cap);
     ev.check('3 Eligibility', 'free account (no seat evidence): refusal', 'not_eligible', free.allowance_refusal);
@@ -424,11 +432,32 @@ describePg('SN synthetic acceptance - CHROME EXTENSION engine (synthetic data, n
     ev.check('3 Eligibility', 'free account: the account gate refuses', { eligible: false, reason: 'subscription_unverified' }, { eligible: freeGate.eligible, reason: (freeGate as any).reason });
 
     // a company with NO entitlement: its (seat-verified) account gets 0
-    expect((await extCall(bindHandler, ids.USER_NOENT, { memberId: urnOf(ids.M_NOENT) }, {}, ids.ORG_NOENT)).status).toBe(200);
+    // SN P2-B3 (CT decision E; CT 2026-12-12 on the acceptance run): ORG_NOENT has NOT accepted the SN agreement yet, so its
+    // Company Admin's bind is refused AGREEMENT_REQUIRED (the BODY's code) and nothing is bound ...
+    const noentBefore = await extCall(bindHandler, ids.USER_NOENT, { memberId: urnOf(ids.M_NOENT) }, {}, ids.ORG_NOENT);
+    expectAnswer(noentBefore, 409, 'AGREEMENT_REQUIRED');
+    ev.check('3 Eligibility', 'unentitled company, agreement NOT accepted: its Company Admin binds -> refused (P2-B3)',
+      { status: 409, error: 'AGREEMENT_REQUIRED' }, { status: noentBefore.status, error: noentBefore.body?.error });
+    // ... then its Company Admin accepts the TEST-ONLY version through the same accept route as step 2
+    const aNoent = parseAgreement(snAgreement(AGREEMENT_VERSION) as never);
+    const actorBefore = mockActor.user;
+    mockActor.user = ids.USER_NOENT;
+    const acceptNoent = call({
+      kind: 'provider', providerKey: SN, shownVersion: aNoent.version, shownTextSha256: aNoent.textSha256,
+      legalCompanyName: 'Synthetic Unentitled Co Ltd', authorityConfirmed: true, acceptedByName: 'Synthetic Unentitled Admin',
+      timezone: 'Europe/London', requestedScopes: ['page_transfer'], idempotencyKey: 'sn-acc-noent-admin-0001',
+    }, { companyId: ids.ORG_NOENT });
+    await (acceptHandler as any)(acceptNoent.req, acceptNoent.res);
+    mockActor.user = actorBefore;
+    ev.check('3 Eligibility', 'unentitled company: its Company Admin accepts the TEST-ONLY version -> HTTP status', 201, acceptNoent.res._status);
+    // ... so the bind now succeeds and the ENTITLEMENT checks below run on a bound, seat-verified account
+    expectAnswer(await extCall(bindHandler, ids.USER_NOENT, { memberId: urnOf(ids.M_NOENT) }, {}, ids.ORG_NOENT), 200);
     await recordSeatEvidence(actor!, { organizationId: ids.ORG_NOENT, memberId: ids.M_NOENT, evidenceRef: 'SYNTH-SEAT-1-NOENT', expiresAt: expires }, w.store);
     const noent = await allowance(ids.USER_NOENT, ids.ORG_NOENT);
     ev.check('3 Eligibility', 'unentitled company: allowance', 0, noent.cap);
     ev.check('3 Eligibility', 'unentitled company: refusal', 'company_not_entitled', noent.allowance_refusal);
+    // scenario-exists (CT 2026-12-12): the company_not_entitled check RAN on a real answer (never skipped, never vacuous)
+    expect(noent).toMatchObject({ cap: 0, allowance_refusal: 'company_not_entitled' });
     ev.put('allowances', { eligible, free, unentitled: noent });
 
     const s2 = await checklist('D. Seat evidence, entitlement and policy recorded by the Super Admin');
@@ -573,7 +602,7 @@ describePg('SN synthetic acceptance - CHROME EXTENSION engine (synthetic data, n
   it('6c. the daily allowance: a 200-lead list on an account with 150 pauses paused_daily_cap and imports no more than 150', async () => {
     const r = call({}, {});
     const actor = await resolveAllowanceActor(r.req, r.res, { organizationId: ids.ORG }, { userCompanyRole: async () => ({ role: 'SUPER_ADMIN', userId: ids.SUPER }) });
-    expect((await extCall(bindHandler, ids.USER_CAP, { memberId: urnOf(ids.M_CAP) })).status).toBe(200);
+    expectAnswer(await extCall(bindHandler, ids.USER_CAP, { memberId: urnOf(ids.M_CAP) }), 200);
     await recordSeatEvidence(actor!, { organizationId: ids.ORG, memberId: ids.M_CAP, evidenceRef: 'SYNTH-SEAT-1-CAP', expiresAt: new Date(Date.now() + 30 * 86400_000).toISOString() }, w.store);
     const start = await allowance(ids.USER_CAP);
     ev.check('6c Allowance cap', 'cap account: allowance at start', { cap: 150, remaining: 150 }, { cap: start.cap, remaining: start.member_remaining_today });

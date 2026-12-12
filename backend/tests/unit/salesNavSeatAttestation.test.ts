@@ -479,6 +479,26 @@ describe('POST/GET /api/salesnav/seat-attestation (company admins only)', () => 
     expect([r._status, r._json]).toEqual([400, { error: 'ACCOUNT_KEY_REQUIRED' }]);
     expect(e.db.t.salesnav_account_eligibility).toHaveLength(0);
   });
+  it('G F6: M1 is ORG\'s; accountKeyFor(ORG_B, M1) against ORG -> 404 NOT_OWNED, nothing written (CONTROL: accountKeyFor(ORG, M1) -> 200)', async () => {
+    const e = await routeEnv('COMPANY_ADMIN');
+    expect(e.db.t.salesnav_member_owner.some((o: any) => o.member_id === M1 && o.organization_id === ORG)).toBe(true);
+    const foreign = await post(e.deps, attestBody({ accountKey: accountKeyFor(ORG_B, M1) }));
+    expect([foreign._status, foreign._json]).toEqual([404, { error: 'NOT_OWNED' }]);
+    expect(e.db.t.salesnav_account_eligibility).toHaveLength(0);
+    expect((await post(e.deps, attestBody({ accountKey: accountKeyFor(ORG, M1) })))._status).toBe(200);
+  });
+  it('G F8: a non-canonical STORED id is keyed by its canonical id on GET (the key POST maps)', async () => {
+    const e = await routeEnv('COMPANY_ADMIN');
+    const RAW = 'ACoAAAattestTest0042';
+    await e.db.table('salesnav_member_owner').insert({ member_id: `urn:li:fsd_profile:${RAW}`, organization_id: ORG });
+    const c = call('GET');
+    await seatAttestationHandler(c.req, c.res, e.deps);
+    expect(c.res._status).toBe(200);
+    const keys = c.res._json.members.map((m: any) => m.accountKey);
+    expect(keys).toContain(accountKeyFor(ORG, RAW));
+    expect(keys).not.toContain(accountKeyFor(ORG, `urn:li:fsd_profile:${RAW}`));
+    expect(JSON.stringify(c.res._json)).not.toContain(RAW);
+  });
   it('walk gap 4 CONTROL: the same body with the account key attests (200)', async () => {
     const e = await routeEnv('COMPANY_ADMIN');
     expect((await post(e.deps, attestBody()))._status).toBe(200);

@@ -30,7 +30,8 @@ export PATH="$PGBIN:$PATH"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 # never near a real database: refuse when any connection variable is set in this shell
-for v in DATABASE_URL SUPABASE_DB_URL SUPABASE_URL PGHOST PGPASSWORD W6_DB_URL NEXT_PUBLIC_SUPABASE_URL SUPABASE_SERVICE_ROLE_KEY; do
+# G F11: also the two current Supabase key names - all four real Supabase values are refused (placeholders exported below)
+for v in DATABASE_URL SUPABASE_DB_URL SUPABASE_URL PGHOST PGPASSWORD W6_DB_URL NEXT_PUBLIC_SUPABASE_URL SUPABASE_SERVICE_ROLE_KEY SUPABASE_SECRET_KEY NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY; do
   [ -n "${!v:-}" ] && fail "refusing to run with $v set in the environment"
 done
 case "$DATA" in *sn-accept-pg*) ;; *) fail "SN_ACCEPT_PG_DIR must name a throwaway sn-accept-pg directory";; esac

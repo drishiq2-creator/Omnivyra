@@ -38,7 +38,7 @@ import {
   attestSeat, DEFAULT_SEAT_ATTESTATION_DAYS, listSeatEligibility, MAX_SEAT_EVIDENCE_DAYS, readMemberSubscriptionEligibility,
   revokeSeatEvidence, SALESNAV_TPIG_PROVIDER, type DecideAgreement,
 } from '../../services/salesNav/allowancePolicy';
-import { accountRefFor, isAccountKey, memberForAccountKey } from '../../services/salesNav/accountKey';
+import { isAccountKey, memberForAccountKey, storedAccountRef } from '../../services/salesNav/accountKey';
 import { seatAttestationText } from '../../services/salesNav/seatAttestationText';
 import { seatEvidenceSubscriptionPort } from '../../services/salesNav/seatEvidence';
 import type { MemberSubscriptionEligibilityPort } from '../../services/salesNav/accountEligibilityGate';
@@ -99,7 +99,7 @@ export async function seatAttestationHandler(req: NextApiRequest, res: NextApiRe
     const members = [];
     for (const { memberId, ...m } of listed) {
       // walk gap 4: the account by key + label - the member id stays here
-      const row = { ...accountRefFor(companyId, memberId), ...m };
+      const row = { ...storedAccountRef(companyId, memberId), ...m };                // G F8: the canonical key
       if (m.state !== 'verified') { members.push(row); continue; }
       let a: unknown;
       try { a = await port.readMemberSubscriptionEligibility(companyId, memberId); } catch { a = null; }
