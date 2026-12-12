@@ -16,9 +16,26 @@ let respond: (url: string) => unknown = () => ({});
 jest.mock('../../services/platformAdapters/baseAdapter', () => ({
   fetchJsonWithBearer: jest.fn(async (url: string, token: string) => { calls.push({ url, token }); return respond(url); }),
 }));
-import { ingestInstagramPost, ingestInstagramGrowth } from '../../services/platformAnalyticsIngester';
+import { ingestInstagramPost, ingestInstagramGrowth, META_GRAPH_BASE } from '../../services/platformAnalyticsIngester';
 
 const TOKEN = 'FB-LOGIN-PAGE-TOKEN-SECRET';
+
+describe('G F4: the ingester Graph version is pinned to metaAuthService.META_GRAPH_VERSION', () => {
+  it('META_GRAPH_BASE uses the same version (both read as text: metaAuthService loads the DB)', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const fs = require('fs'); const path = require('path');
+    const auth = fs.readFileSync(path.join(__dirname, '..', '..', 'auth', 'metaAuthService.ts'), 'utf8');
+    const m = /export const META_GRAPH_VERSION = '(v\d+\.\d+)'/.exec(auth);
+    expect(m).not.toBeNull();
+    expect(META_GRAPH_BASE).toBe(`https://graph.facebook.com/${m![1]}`);
+  });
+  it('no hard-coded graph.facebook.com/vNN.N URL is left in the ingester (every Meta URL goes through META_GRAPH_BASE)', () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const src = require('fs').readFileSync(require('path').join(__dirname, '..', '..', 'services', 'platformAnalyticsIngester.ts'), 'utf8');
+    const hardCoded = src.split('\n').filter((l: string) => /graph\.facebook\.com\/v\d+\.\d+\//.test(l));
+    expect(hardCoded).toEqual([]);
+  });
+});
 const insights = (pairs: Record<string, number>) => ({ data: Object.entries(pairs).map(([name, value]) => ({ name, values: [{ value }] })) });
 
 beforeEach(() => { calls.length = 0; respond = () => ({}); });

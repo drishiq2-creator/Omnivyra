@@ -370,3 +370,36 @@ describe('F1 round 2: a valid 2xx with NONE of the requested metrics is "not ret
     expect(norm.markPollDone.mock.calls).toEqual([['poll-B']]);
   });
 });
+
+describe('G F3 (26c4e0d7b): a metric the provider did NOT return is stored as null (not measured), never an invented 0', () => {
+  // content_analytics.impressions / views are integer, nullable, DEFAULT 0 in PROD: the job must pass an EXPLICIT null,
+  // or the column default (and the old `?? 0`) turns "not measured" into a stored 0.
+  it('Instagram (no impressions metric any more): impressions null, views = the plays value', async () => {
+    mockState.polls = [poll({ platform: 'instagram', platform_post_id: 'ig-media-9' })];
+    routes = [{ match: 'graph.facebook.com/v22.0/ig-media-9/insights', status: 200, body: { data: [
+      { name: 'likes', values: [{ value: 3 }] }, { name: 'views', values: [{ value: 55 }] },
+    ] } }];
+    await runPendingPostPolls();
+    expect(norm.upsertPostAnalytics).toHaveBeenCalledTimes(1);
+    const m = norm.upsertPostAnalytics.mock.calls[0][0].metrics;
+    expect(m).toMatchObject({ likes: 3, views: 55 });
+    expect(m.impressions).toBeNull();
+  });
+  it('LinkedIn (returns neither views nor impressions): both null, likes kept', async () => {
+    mockState.polls = [poll({})];
+    routes = [{ match: 'socialActions', status: 200, body: { likesSummary: { totalLikes: 7 } } }];
+    await runPendingPostPolls();
+    const m = norm.upsertPostAnalytics.mock.calls[0][0].metrics;
+    expect(m.likes).toBe(7);
+    expect(m.views).toBeNull();
+    expect(m.impressions).toBeNull();
+  });
+  it('CONTROL: a provider that DOES return impressions keeps the real number (Facebook post_impressions)', async () => {
+    mockState.polls = [poll({ platform: 'facebook', platform_post_id: 'fb-post-1' })];
+    routes = [{ match: 'graph.facebook.com/v22.0/fb-post-1/insights', status: 200, body: { data: [
+      { name: 'post_impressions', values: [{ value: 40 }] }, { name: 'post_reach', values: [{ value: 30 }] },
+    ] } }];
+    await runPendingPostPolls();
+    expect(norm.upsertPostAnalytics.mock.calls[0][0].metrics).toMatchObject({ impressions: 40, reach: 30 });
+  });
+});

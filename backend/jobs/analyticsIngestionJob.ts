@@ -203,11 +203,15 @@ export async function runPendingPostPolls(batchSize = 50): Promise<void> {
           likes:       raw.likes       ?? 0,
           comments:    raw.comments    ?? 0,
           shares:      raw.shares      ?? 0,
-          views:       raw.views       ?? 0,
+          // G F3 (CT 12-12): views / impressions the provider did NOT return are "not measured", so an EXPLICIT null.
+          // content_analytics.impressions/views are nullable with DEFAULT 0 in PROD, so `?? 0` (or omitting the key)
+          // stored an invented 0, e.g. Instagram has no impressions metric any more. The other metrics keep `?? 0`
+          // for now: the normaliser does arithmetic on them (engagement rate). The per-metric job half is PL-296.
+          views:       raw.views       ?? null,
           saves:       raw.saves       ?? 0,
           reactions:   raw.reactions   ?? 0,
           reach:       raw.reach       ?? 0,
-          impressions: raw.impressions ?? 0,
+          impressions: raw.impressions ?? null,
           raw:         raw.raw         ?? {},
         },
       });

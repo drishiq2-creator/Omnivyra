@@ -376,6 +376,8 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
     // 12-12), so the authoritative source is Graph GET /me/permissions (token in the Authorization header). A failed
     // read writes NOTHING: the previous value stays, never a false empty "nothing granted". The exchange scope, if
     // it is ever present, is the fallback. The connect never fails because of this read.
+    // Known residual (PL-297, accepted by G/CT): on a RECONNECT after the user removed a permission, a failed read
+    // keeps the older, larger set. That is an honest "as of granted_scopes_recorded_at", not a fresh claim.
     const permissionsRead = await fetchMetaGrantedScopes(accessToken);
     const exchangeScopes = normaliseScopes(longLivedData.scope ?? tokenData.scope, 'comma');
     // `=== true` / `=== false`, not truthiness: with strict:false the union only narrows on an explicit literal check
