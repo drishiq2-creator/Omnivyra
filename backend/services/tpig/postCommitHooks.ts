@@ -8,7 +8,11 @@
  *
  * Slots (fixed names, fixed order):
  *   accept:   document_render -> resolve_pending_request -> acceptance_email
- *   withdraw: withdrawal_email
+ *   withdraw: withdrawal_email -> withdrawal_revoke_salesnav
+ *
+ * 'withdrawal_revoke_salesnav' (SN decision F, salesNav/agreementWithdrawalRevoke.ts): after the notice is queued,
+ * revoke the company's Sales Navigator read sessions and close its open runs - only for a real withdrawal of the
+ * Sales Navigator provider agreement (it reads the identity itself; any other agreement is a no-op).
  *
  * 'resolve_pending_request' is built in (acceptanceService.resolvePendingRequestHook). 'document_render',
  * 'acceptance_email' and 'withdrawal_email' are INTEGRATION POINTS owned by another workstream
@@ -32,11 +36,11 @@ export interface PostCommitActor {
 export type PostCommitHookFactory = (actor: PostCommitActor) => PostCommitHook;
 
 export const ACCEPT_HOOK_SLOTS = ['document_render', 'resolve_pending_request', 'acceptance_email'] as const;
-export const WITHDRAW_HOOK_SLOTS = ['withdrawal_email'] as const;
+export const WITHDRAW_HOOK_SLOTS = ['withdrawal_email', 'withdrawal_revoke_salesnav'] as const;
 export type AcceptHookSlot = (typeof ACCEPT_HOOK_SLOTS)[number];
 export type WithdrawHookSlot = (typeof WITHDRAW_HOOK_SLOTS)[number];
 /** Slots another workstream fills. 'resolve_pending_request' is built in and cannot be replaced. */
-export type RegistrableHookSlot = 'document_render' | 'acceptance_email' | 'withdrawal_email';
+export type RegistrableHookSlot = 'document_render' | 'acceptance_email' | 'withdrawal_email' | 'withdrawal_revoke_salesnav';
 
 const BUILT_IN: Readonly<Partial<Record<AcceptHookSlot | WithdrawHookSlot, PostCommitHookFactory>>> = {
   resolve_pending_request: (actor) => resolvePendingRequestHook(actor.userId),
@@ -44,7 +48,7 @@ const BUILT_IN: Readonly<Partial<Record<AcceptHookSlot | WithdrawHookSlot, PostC
 
 const registered = new Map<RegistrableHookSlot, PostCommitHookFactory>();
 
-const REGISTRABLE: ReadonlySet<string> = new Set(['document_render', 'acceptance_email', 'withdrawal_email']);
+const REGISTRABLE: ReadonlySet<string> = new Set(['document_render', 'acceptance_email', 'withdrawal_email', 'withdrawal_revoke_salesnav']);
 
 /** Register the factory for an integration slot. Replaces any earlier registration of the same slot. */
 export function registerPostCommitHook(slot: RegistrableHookSlot, factory: PostCommitHookFactory): void {

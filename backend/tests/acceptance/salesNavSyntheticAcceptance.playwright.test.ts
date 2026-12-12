@@ -23,12 +23,7 @@ const mockActor = { user: '' };
 let mockCat: unknown = null;
 
 jest.mock('../../../lib/platform/routeFactory', () => ({ createApiRoute: (h: unknown) => h }));
-// CT SAFETY ruling: the server gate requires a FINAL notice; the repository's is a placeholder. TEST ONLY (as the
-// Chrome suite does at its step C): the same version and text, its wording status treated as final.
-jest.mock('../../services/salesNav/restrictionAck', () => {
-  const actual = jest.requireActual('../../services/salesNav/restrictionAck');
-  return { ...actual, SALESNAV_RESTRICTION_ACK: { ...actual.SALESNAV_RESTRICTION_ACK, status: 'final' } };
-});
+// SN switch-on P2 commit 2: the server gate's steps 3-4 are the SN agreement - no LinkedIn notice mock is needed.
 jest.mock('../../db/writeOwner', () => ({
   ownedDbTable: (t: string) => { if (/^salesnav_/.test(t)) throw new Error(`harness tripwire: ${t} via the default client`); return mockTpig.table(t); },
   ownedDbRpc: (fn: string, args: Record<string, unknown>) => { if (/^salesnav_/.test(fn)) throw new Error(`harness tripwire: ${fn}`); return mockTpig.rpc(fn, args); },
@@ -64,11 +59,10 @@ import { resolveAllowanceActor } from '../../services/salesNav/allowanceActor';
 import { allowanceStatusToday, bindSalesNavMember } from '../../services/salesNav/store';
 import { recordSeatEvidence, setCentralPolicy, setCompanyAllowance } from '../../services/salesNav/allowancePolicy';
 import { SALESNAV_SOURCE, salesNavSourceType } from '../../services/salesNav/contract';
-import { recordSalesNavAck, SALESNAV_RESTRICTION_ACK } from '../../services/salesNav/restrictionAck';
 import { secureTargetDouble } from '../helpers/secureBrowserDouble';
 import {
   buildWorld, call, describePg, DISTINCT_LEADS, evidence, fieldTable, idsFor, IN_RUN_DUPLICATES, jsdomPage, openPg, PAGE_PLAN,
-  READER_REFUSED_ROWS, REFERENCE_URL, ackLedgerDouble, SAMPLE_LOCATIONS, sampleOf, scenarioPages, seedCompanies, syntheticLeads, urnOf, pick, type World,
+  READER_REFUSED_ROWS, REFERENCE_URL, SAMPLE_LOCATIONS, sampleOf, scenarioPages, seedCompanies, syntheticLeads, urnOf, pick, type World,
 } from './salesNavSyntheticAcceptance.harness';
 
 const ids = idsFor('2');
@@ -173,10 +167,7 @@ describePg('SN synthetic acceptance - MANAGED PLAYWRIGHT engine, fake browser dr
     await (acceptHandler as any)(acc.req, acc.res);
     expect(acc.res._status).toBe(201);
     expect(await bindSalesNavMember({ organizationId: ids.ORG, initiatedBy: ids.USER }, 'extension', ids.M_EXT, w.store)).toEqual({ bound: true });
-    // the LinkedIn notice acknowledged for both transports (the REAL recordSalesNavAck; its ledger write is the double)
-    for (const transport of ['extension', 'rpa'] as const) {
-      await recordSalesNavAck({ organizationId: ids.ORG, initiatedBy: ids.USER }, { transport, shownVersion: SALESNAV_RESTRICTION_ACK.version, shownTextSha256: SALESNAV_RESTRICTION_ACK.textSha256 }, { record: ackLedgerDouble(mockTpig), notice: SALESNAV_RESTRICTION_ACK });
-    }
+    // P2 commit 2: no LinkedIn notice acknowledgement - the SN agreement accepted above is the one acceptance (every transport)
     const r = call({}, {});
     const actor = await resolveAllowanceActor(r.req, r.res, { organizationId: ids.ORG }, { userCompanyRole: async () => ({ role: 'SUPER_ADMIN', userId: ids.SUPER }) });
     expect(await setCentralPolicy(actor!, { category: 'sales_navigator', defaultDaily: 150, maxDaily: 200 }, w.store)).toEqual({ ok: true });

@@ -25,12 +25,12 @@ import catalogueJson from '../../../config/integration-agreements/catalogue.json
 const ORG = '11111111-1111-4111-8111-111111111111';
 const ADMIN = '33333333-3333-4333-8333-333333333333';
 const NOW = new Date('2027-03-15T12:00:00.000Z');
-const li = { agreementId: 'provider-social-linkedin', kind: 'provider', providerKey: 'social:linkedin', version: 'v1', status: 'approved',
+const li = { agreementId: 'provider-crm-hubspot', kind: 'provider', providerKey: 'crm:hubspot', version: 'v1', status: 'approved',
   publishedAt: '2027-03-01T00:00:00.000Z', material: true, title: 'T', sections: [{ heading: 'S', body: 'B' }], scopes: [] };
 const c = loadAgreementCatalogue(catalogueJson as never, [li] as never);
 const a = parseAgreement(li as never);
 const input = {
-  organizationId: ORG, userId: ADMIN, kind: 'provider' as const, providerKey: 'social:linkedin', shownVersion: 'v1', shownTextSha256: a.textSha256,
+  organizationId: ORG, userId: ADMIN, kind: 'provider' as const, providerKey: 'crm:hubspot', shownVersion: 'v1', shownTextSha256: a.textSha256,
   legalCompanyName: 'Acme', authorityConfirmed: true, acceptedByName: 'Ada', timezone: 'UTC', idempotencyKey: 'key-00000002',
 };
 const dbError = (code: string) => ({ data: null, error: { code, message: `tpig_record_acceptance: ${code}` } });
@@ -49,7 +49,7 @@ describe('20270316000100: TP410 from tpig_record_acceptance', () => {
   it('the race: the app read sees NO current acceptance, the database refuses with TP410 -> TpigAcceptRefused already_accepted_current_version (409)', async () => {
     const rows: TpigLedgerRow[] = [];
     // the scenario EXISTS: the app's own check lets this request through (nothing current yet), so only the DB can refuse
-    expect(decideFromRows({ agreement: a, providerKey: 'social:linkedin', rows, now: NOW }).state).not.toBe('current');
+    expect(decideFromRows({ agreement: a, providerKey: 'crm:hubspot', rows, now: NOW }).state).not.toBe('current');
     mockRpc.mockResolvedValue(dbError('TP410'));
     const e = await acceptIntegrationAgreement(input, { catalogue: c, isAdmin: async () => true, readRows: async () => rows, now: () => NOW })
       .catch((x) => x);
@@ -81,7 +81,7 @@ describe('20270316000100: TP410 from tpig_record_acceptance', () => {
     expect((await acceptIntegrationAgreement(input, deps).catch((x) => x)).code).toBe('write_failed');
     // green control: a recorded acceptance is returned
     mockRpc.mockResolvedValue({ data: { replayed: false, consent_record_id: '66666666-6666-4666-8666-666666666666',
-      document_id: '77777777-7777-4777-8777-777777777777', agreement_id: 'provider-social-linkedin', agreement_version: 'v1' }, error: null });
+      document_id: '77777777-7777-4777-8777-777777777777', agreement_id: 'provider-crm-hubspot', agreement_version: 'v1' }, error: null });
     expect(await acceptIntegrationAgreement(input, deps)).toMatchObject({ replayed: false, agreementVersion: 'v1' });
   });
 });

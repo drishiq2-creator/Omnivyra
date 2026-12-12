@@ -23,8 +23,6 @@ import { FakeTpigDb } from '../helpers/fakeTpigDb';
 const mockTpig = new FakeTpigDb();
 const mockActor = { user: '' };
 let mockCat: unknown = null;
-/** The LinkedIn notice: the repository's text and version; its wording STATUS is switchable here (TEST ONLY). */
-const mockNotice: { v: any } = { v: null };
 const mockApi: { route: (url: string, init?: any) => Promise<{ status: number; body: unknown }> } = { route: async () => ({ status: 500, body: null }) };
 
 jest.mock('../../../lib/platform/routeFactory', () => ({ createApiRoute: (h: unknown) => h }));
@@ -51,11 +49,6 @@ jest.mock('@/lib/apiFetch', () => ({
     return { status: r.status, ok: r.status >= 200 && r.status < 300, json: async () => r.body };
   },
 }));
-jest.mock('../../services/salesNav/restrictionAck', () => {
-  const actual = jest.requireActual('../../services/salesNav/restrictionAck');
-  mockNotice.v = { ...actual.SALESNAV_RESTRICTION_ACK };
-  return { ...actual, get SALESNAV_RESTRICTION_ACK() { return mockNotice.v; } };
-});
 jest.mock('../../../lib/security/safeFetch', () => ({ safeFetch: jest.fn(async (u: string) => { throw new Error(`harness: unexpected egress ${u}`); }) }));
 
 import type { Client } from 'pg';
@@ -78,8 +71,10 @@ import {
   currentPolicyMax, readCompanyEntitlement, readMemberSubscriptionEligibility, recordSeatEvidence, setCentralPolicy, setCompanyAllowance,
 } from '../../services/salesNav/allowancePolicy';
 import { SALESNAV_ELIGIBILITY_MECHANISM, SALESNAV_SOURCE, salesNavSourceType } from '../../services/salesNav/contract';
+import { bindSalesNavMember } from '../../services/salesNav/store';
 import { normalizeSalesNavLocation } from '../../services/salesNav/location';
-import { recordSalesNavAck, SALESNAV_RESTRICTION_ACK } from '../../services/salesNav/restrictionAck';
+import { SALESNAV_RESTRICTION_ACK } from '../../services/salesNav/restrictionAck';
+import { salesNavRouteGate } from '../../services/salesNav/gate';
 import { accountKeyFor, allocationHandler } from '../../apiHandlers/salesNav/allocationRoutes';
 import { loadGovernance, loadSetupState } from '../../../components/prospects/salesnav/onboarding/onboardingClient';
 import { buildOnboardingSteps, submissionEnabled } from '../../../components/prospects/salesnav/onboarding/onboardingSteps';
@@ -125,13 +120,7 @@ function uiDeps(): SalesNavUiDeps {
       role: (mockTpig.tables.user_company_roles.find((r) => r.user_id === mockActor.user && r.company_id === companyId && r.status === 'active')?.role ?? null) as never,
       userId: mockActor.user,
     }),
-    // the REAL recordSalesNavAck (version + text-hash check); only its consent-ledger write lands in the FakeTpigDb
-    recordAck: (ctx, input) => recordSalesNavAck(ctx, input, { record: (async (c: any) => {
-      mockTpig.tables.consent_records.push({ id: `ack-${mockTpig.tables.consent_records.length + 1}`, organization_id: c.organizationId, platform: c.platform,
-        capability: c.capability, consent_version: c.consentVersion, granted_by: c.grantedBy, granted_at: c.grantedAt, revoked_at: null, revoked_by: null,
-        scope_snapshot: c.scopeSnapshot, metadata: c.metadata });
-      return { id: 'ack' };
-    }) as any, notice: SALESNAV_RESTRICTION_ACK }),   // SN B1: the notice in force here (the switchable TEST-ONLY status)
+    // P2 commit 2: POST /ack is retired (410) and records nothing - no recordAck double any more
     readiness: { env: { ...LEGAL_TEST_ENV, ...TPIG_TEST_ENV }, rpaLoginDisabled: true },
     eligibility: {
       // integration: no subscription / authorised-list DI - the read's production default port (C's seat evidence)
@@ -146,8 +135,20 @@ function extDeps(userId: string, orgId = ids.ORG): SalesNavExtensionDeps {
     auth: async () => ({ session: sessionOf(userId, orgId) }), gate: w.gate, governance: w.governance, legalCleared: w.legalCleared,
     store: w.store, screen: w.pi.screen as any, ingest: w.pi.ingest as any, secretFor: () => 'test-only-secret',
     // SN B1: /bind needs a Company Admin or a live account invitation. The role is the production read (getUserRole
-    // over the FakeTpigDb roles); the invitation is B2's, not built yet - stand-in: the account owner holds one.
-    hasAccountInvitation: async () => true,
+    // over the FakeTpigDb roles). SN B3: an invited member's bind REDEEMS the invitation (080). Stand-in here: the
+    // account owner holds one, and the redeem is performed by the store's own extension bind (the same 073 rules the
+    // RPC applies: one owning company per member, one member per user and transport) - the throwaway schema's harness
+    // RPC serves salesnav_* functions only and the member roles live in the FakeTpigDb, so the real 080 redeem (with its
+    // membership check) is proven by the 080 replay and the bind-role unit suite, not here.
+    // (G Q6 INFO) the stand-in answers the STORE's bind reasons (e.g. store_unreadable, no_user), which are not all
+    // 080 redeem codes; only the success path ('redeemed') is exercised by this suite.
+    accountInvitation: async () => 'synthetic-invitation',
+    rpc: async (fn: string, args: Record<string, unknown>) => {
+      if (fn !== 'redeem_salesnav_account_invitation') return { data: null, error: { code: 'PGRST202' }, status: 404 };
+      const out = await bindSalesNavMember({ organizationId: String(args.p_organization_id), initiatedBy: String(args.p_user_id) } as never,
+        'extension', String(args.p_member_id), w.store);
+      return { data: 'reason' in out ? out.reason : 'redeemed', error: null, status: 200 };
+    },
   };
 }
 function engineDeps(): EngineSelectionDeps {
@@ -167,6 +168,13 @@ async function extCall(handler: (req: any, res: any, d: SalesNavExtensionDeps) =
   const c = call(body, query);
   await handler(c.req, c.res, extDeps(userId, orgId));
   return { status: c.res._status as number, body: c.res._json as any };
+}
+/**
+ * CT 2026-12-12 (acceptance run on de2a75cf5): a bind answer is asserted WITH its body, so a failure shows the code the
+ * route sent - never only "409".
+ */
+function expectAnswer(r: { status: number; body: unknown }, status: number, code?: string) {
+  expect({ status: r.status, body: r.body }).toMatchObject(code ? { status, body: { error: code } } : { status });
 }
 async function allowance(userId: string, orgId = ids.ORG) {
   const s = await extCall(statusHandler, userId, {}, {}, orgId);
@@ -261,6 +269,10 @@ describePg('SN synthetic acceptance - CHROME EXTENSION engine (synthetic data, n
     ev.check('1 Onboarding', 'start: extension step', 'action_needed', statusOf(s, 'extension'));
     ev.check('1 Onboarding', 'start: agreement accepted step is not complete', true, statusOf(s, 'agreement_accepted') !== 'complete');
     ev.check('1 Onboarding', 'start: saved-list submission enabled', false, s.submissionEnabled);
+    // G C-2 (P2c3): the harness gate is CLOSED before any acceptance - the approved TEST-ONLY agreement is in the catalogue,
+    // the legal switch and flags are open, nobody has accepted: step 4 decides 'required' (mutant M6 must die HERE)
+    ev.check('3 Eligibility', 'server gate BEFORE acceptance',
+      { allowed: false, reason: 'tpig_agreement:required' }, await w.gate({ organizationId: ids.ORG, initiatedBy: ids.USER } as any, 'extension'));
   });
 
   it('2. agreement: placeholder refused; TEST-ONLY version accepted through the real TPIG route; the ledger row', async () => {
@@ -310,7 +322,8 @@ describePg('SN synthetic acceptance - CHROME EXTENSION engine (synthetic data, n
     ev.check('2 Agreement', 'TPIG decision after acceptance', { allowed: true, state: 'current', acceptedVersion: AGREEMENT_VERSION },
       { allowed: d.allowed, state: d.state, acceptedVersion: (d as any).acceptedVersion });
     const s = await checklist('B. TEST-ONLY agreement accepted by the Company Admin');
-    ev.check('1 Onboarding', 'after acceptance: agreement step (blocked only by the LinkedIn notice, not yet acknowledged)', true, ['action_needed', 'unavailable'].includes(String(statusOf(s, 'agreement_accepted'))));
+    // P2 (CT D1): the SN agreement is the one acceptance - no LinkedIn notice acknowledgement follows it any more
+    ev.check('1 Onboarding', 'after acceptance: agreement step complete (the SN agreement is the one acceptance)', 'complete', statusOf(s, 'agreement_accepted'));
     ev.check('1 Onboarding', 'after acceptance: submission still OFF (account not ready)', false, s.submissionEnabled);
   });
 
@@ -319,36 +332,44 @@ describePg('SN synthetic acceptance - CHROME EXTENSION engine (synthetic data, n
     paired = true;
     const bound = await extCall(bindHandler, ids.USER, { memberId: urnOf(ids.M_EXT) });
     ev.check('3 Eligibility', 'extension binds the attested member (POST /api/salesnav/bind)', 200, bound.status);
-    // SN B1: the notice is acknowledged company-wide, so an ordinary member is refused and the Company Admin records it
+    expectAnswer(bound, 200);
+    // SN switch-on P2 commit 2 (CT D1): POST /ack is RETIRED - 410 for the member AND the Company Admin; nothing recorded
+    const ledgerBefore = mockTpig.tables.consent_records.length;
     mockActor.user = ids.USER;
     const memberAck = call({ transport: 'extension', shownVersion: SALESNAV_RESTRICTION_ACK.version, shownTextSha256: SALESNAV_RESTRICTION_ACK.textSha256 }, { companyId: ids.ORG });
     await ackHandler(memberAck.req, memberAck.res, uiDeps());
-    ev.check('3 Eligibility', 'an ordinary member cannot acknowledge the company notice (POST /api/salesnav/ack)', 403, memberAck.res._status);
-    // SN B1: the REPOSITORY notice is a placeholder, so even the Company Admin's acknowledgement is refused (nothing written)
+    ev.check('3 Eligibility', 'POST /api/salesnav/ack by a member: retired (410 ACK_REPLACED_BY_AGREEMENT)',
+      { status: 410, body: { error: 'ACK_REPLACED_BY_AGREEMENT' } }, { status: memberAck.res._status, body: memberAck.res._json });
     mockActor.user = ids.ADMIN;
-    const placeholderAck = call({ transport: 'extension', shownVersion: SALESNAV_RESTRICTION_ACK.version, shownTextSha256: SALESNAV_RESTRICTION_ACK.textSha256 }, { companyId: ids.ORG });
-    await ackHandler(placeholderAck.req, placeholderAck.res, uiDeps());
+    const adminAck = call({ transport: 'extension', shownVersion: SALESNAV_RESTRICTION_ACK.version, shownTextSha256: SALESNAV_RESTRICTION_ACK.textSha256 }, { companyId: ids.ORG });
+    await ackHandler(adminAck.req, adminAck.res, uiDeps());
     mockActor.user = ids.USER;
-    ev.check('3 Eligibility', 'the placeholder notice cannot be acknowledged (409 NOTICE_NOT_FINAL)',
-      { status: 409, body: { error: 'NOTICE_NOT_FINAL' } }, { status: placeholderAck.res._status, body: placeholderAck.res._json });
-    const s0 = await checklist('C0. Extension paired, account bound - the REPOSITORY notice is still a placeholder (not acknowledgeable)');
-    ev.check('1 Onboarding', 'with the repository (placeholder) notice: agreement step', 'unavailable', statusOf(s0, 'agreement_accepted'));
-    ev.check('1 Onboarding', 'with the repository (placeholder) notice: submission OFF', false, s0.submissionEnabled);
-    // CT SAFETY ruling: with the PLACEHOLDER notice the SERVER gate refuses too (not only the checklist), even with the
-    // legal switch open in the test env
-    ev.check('3 Eligibility', 'server gate with the placeholder notice (legal open in the TEST env)',
-      { allowed: false, reason: 'notice_not_final' }, await w.gate({ organizationId: ids.ORG, initiatedBy: ids.USER } as any, 'extension'));
-    mockNotice.v = { ...mockNotice.v, status: 'final' };          // TEST ONLY: the notice wording treated as final (same version and text)
-    mockActor.user = ids.ADMIN;
-    const ack = call({ transport: 'extension', shownVersion: SALESNAV_RESTRICTION_ACK.version, shownTextSha256: SALESNAV_RESTRICTION_ACK.textSha256 }, { companyId: ids.ORG });
-    await ackHandler(ack.req, ack.res, uiDeps());
-    mockActor.user = ids.USER;
-    ev.put('ackResponse', { status: ack.res._status, body: ack.res._json });
-    ev.check('3 Eligibility', 'LinkedIn notice (final, TEST ONLY) acknowledged by the Company Admin (POST /api/salesnav/ack)', 200, ack.res._status);
-    ev.check('3 Eligibility', 'CONTROL: server gate with the notice marked final (TEST ONLY)',
+    ev.put('ackResponse', { status: adminAck.res._status, body: adminAck.res._json });
+    ev.check('3 Eligibility', 'POST /api/salesnav/ack by the Company Admin: retired (410 ACK_REPLACED_BY_AGREEMENT)',
+      { status: 410, body: { error: 'ACK_REPLACED_BY_AGREEMENT' } }, { status: adminAck.res._status, body: adminAck.res._json });
+    ev.check('3 Eligibility', 'the retired /ack recorded nothing in the consent ledger', ledgerBefore, mockTpig.tables.consent_records.length);
+    // CT SAFETY ruling (MIGRATED, P2): the REPOSITORY's SN agreement text can never open Sales Navigator, even with the
+    // legal switch open in the test env - the REAL repository catalogue (not this suite's TEST-ONLY one) -> notice_not_final,
+    // and the acceptance is never even decided
+    const repoCatalogue = jest.requireActual('../../services/tpig/agreementCatalogue').getAgreementCatalogue();
+    const decideSpy = jest.fn(decideIntegrationAgreement);
+    ev.check('3 Eligibility', 'server gate with the REPOSITORY SN agreement (a draft; legal open in the TEST env)',
+      { allowed: false, reason: 'notice_not_final' },
+      await salesNavRouteGate({ organizationId: ids.ORG, initiatedBy: ids.USER } as any, 'extension', { env: LEGAL_TEST_ENV, evaluate: w.flagsOn, catalogue: repoCatalogue, decide: decideSpy as any }));
+    ev.check('3 Eligibility', 'with the repository SN agreement the acceptance is never decided', 0, decideSpy.mock.calls.length);
+    // G S1: an APPROVED status on a PLACEHOLDER text is still refused (and still not decided)
+    const placeholderCat = buildCat(snAgreement(AGREEMENT_VERSION, { sections: [{ heading: 'Terms', body: 'Fees: [[OMNIVYRA-PLACEHOLDER]]' }] }));
+    ev.check('3 Eligibility', 'TEST-ONLY catalogue: the approved SN version is a placeholder', true, (placeholderCat as any).agreements.get('provider-salesnav-linkedin_sales_navigator')?.placeholder === true);
+    ev.check('3 Eligibility', 'server gate with an APPROVED but PLACEHOLDER SN agreement',
+      { allowed: false, reason: 'notice_not_final' },
+      await salesNavRouteGate({ organizationId: ids.ORG, initiatedBy: ids.USER } as any, 'extension', { env: LEGAL_TEST_ENV, evaluate: w.flagsOn, catalogue: placeholderCat as any, decide: decideSpy as any }));
+    ev.check('3 Eligibility', 'with a placeholder SN agreement the acceptance is never decided', 0, decideSpy.mock.calls.length);
+    // CONTROL: the suite's approved TEST-ONLY agreement, accepted above by the Company Admin -> the gate clears (the
+    // harness gate reads this process's catalogue and the ledger the real acceptance wrote)
+    ev.check('3 Eligibility', 'CONTROL: server gate with the accepted TEST-ONLY SN agreement',
       { allowed: true, reason: 'cleared' }, await w.gate({ organizationId: ids.ORG, initiatedBy: ids.USER } as any, 'extension'));
-    const s1 = await checklist('C. Same, with the notice wording marked final (TEST ONLY); no seat evidence yet');
-    ev.check('1 Onboarding', 'notice final (TEST ONLY): agreement step', 'complete', statusOf(s1, 'agreement_accepted'));
+    const s1 = await checklist('C. Extension paired, account bound, the TEST-ONLY SN agreement accepted; no seat evidence yet');
+    ev.check('1 Onboarding', 'agreement accepted: agreement step', 'complete', statusOf(s1, 'agreement_accepted'));
     ev.check('1 Onboarding', 'before seat evidence: subscription step is not passing', true, !['complete', 'reported'].includes(String(statusOf(s1, 'subscription_eligibility'))));
     ev.check('1 Onboarding', 'before seat evidence: submission OFF', false, s1.submissionEnabled);
 
@@ -403,7 +424,7 @@ describePg('SN synthetic acceptance - CHROME EXTENSION engine (synthetic data, n
     ev.check('3 Allocation', 'CONTROL: resumed account: allowance back to the policy default 150', 150, (await allowance(ids.USER)).cap);
 
     // a FREE account: owned by the company, bound by its user, NO seat evidence
-    expect((await extCall(bindHandler, ids.USER_FREE, { memberId: urnOf(ids.M_FREE) })).status).toBe(200);
+    expectAnswer(await extCall(bindHandler, ids.USER_FREE, { memberId: urnOf(ids.M_FREE) }), 200);
     const free = await allowance(ids.USER_FREE);
     ev.check('3 Eligibility', 'free account (no seat evidence): allowance', 0, free.cap);
     ev.check('3 Eligibility', 'free account (no seat evidence): refusal', 'not_eligible', free.allowance_refusal);
@@ -411,11 +432,32 @@ describePg('SN synthetic acceptance - CHROME EXTENSION engine (synthetic data, n
     ev.check('3 Eligibility', 'free account: the account gate refuses', { eligible: false, reason: 'subscription_unverified' }, { eligible: freeGate.eligible, reason: (freeGate as any).reason });
 
     // a company with NO entitlement: its (seat-verified) account gets 0
-    expect((await extCall(bindHandler, ids.USER_NOENT, { memberId: urnOf(ids.M_NOENT) }, {}, ids.ORG_NOENT)).status).toBe(200);
+    // SN P2-B3 (CT decision E; CT 2026-12-12 on the acceptance run): ORG_NOENT has NOT accepted the SN agreement yet, so its
+    // Company Admin's bind is refused AGREEMENT_REQUIRED (the BODY's code) and nothing is bound ...
+    const noentBefore = await extCall(bindHandler, ids.USER_NOENT, { memberId: urnOf(ids.M_NOENT) }, {}, ids.ORG_NOENT);
+    expectAnswer(noentBefore, 409, 'AGREEMENT_REQUIRED');
+    ev.check('3 Eligibility', 'unentitled company, agreement NOT accepted: its Company Admin binds -> refused (P2-B3)',
+      { status: 409, error: 'AGREEMENT_REQUIRED' }, { status: noentBefore.status, error: noentBefore.body?.error });
+    // ... then its Company Admin accepts the TEST-ONLY version through the same accept route as step 2
+    const aNoent = parseAgreement(snAgreement(AGREEMENT_VERSION) as never);
+    const actorBefore = mockActor.user;
+    mockActor.user = ids.USER_NOENT;
+    const acceptNoent = call({
+      kind: 'provider', providerKey: SN, shownVersion: aNoent.version, shownTextSha256: aNoent.textSha256,
+      legalCompanyName: 'Synthetic Unentitled Co Ltd', authorityConfirmed: true, acceptedByName: 'Synthetic Unentitled Admin',
+      timezone: 'Europe/London', requestedScopes: ['page_transfer'], idempotencyKey: 'sn-acc-noent-admin-0001',
+    }, { companyId: ids.ORG_NOENT });
+    await (acceptHandler as any)(acceptNoent.req, acceptNoent.res);
+    mockActor.user = actorBefore;
+    ev.check('3 Eligibility', 'unentitled company: its Company Admin accepts the TEST-ONLY version -> HTTP status', 201, acceptNoent.res._status);
+    // ... so the bind now succeeds and the ENTITLEMENT checks below run on a bound, seat-verified account
+    expectAnswer(await extCall(bindHandler, ids.USER_NOENT, { memberId: urnOf(ids.M_NOENT) }, {}, ids.ORG_NOENT), 200);
     await recordSeatEvidence(actor!, { organizationId: ids.ORG_NOENT, memberId: ids.M_NOENT, evidenceRef: 'SYNTH-SEAT-1-NOENT', expiresAt: expires }, w.store);
     const noent = await allowance(ids.USER_NOENT, ids.ORG_NOENT);
     ev.check('3 Eligibility', 'unentitled company: allowance', 0, noent.cap);
     ev.check('3 Eligibility', 'unentitled company: refusal', 'company_not_entitled', noent.allowance_refusal);
+    // scenario-exists (CT 2026-12-12): the company_not_entitled check RAN on a real answer (never skipped, never vacuous)
+    expect(noent).toMatchObject({ cap: 0, allowance_refusal: 'company_not_entitled' });
     ev.put('allowances', { eligible, free, unentitled: noent });
 
     const s2 = await checklist('D. Seat evidence, entitlement and policy recorded by the Super Admin');
@@ -560,7 +602,7 @@ describePg('SN synthetic acceptance - CHROME EXTENSION engine (synthetic data, n
   it('6c. the daily allowance: a 200-lead list on an account with 150 pauses paused_daily_cap and imports no more than 150', async () => {
     const r = call({}, {});
     const actor = await resolveAllowanceActor(r.req, r.res, { organizationId: ids.ORG }, { userCompanyRole: async () => ({ role: 'SUPER_ADMIN', userId: ids.SUPER }) });
-    expect((await extCall(bindHandler, ids.USER_CAP, { memberId: urnOf(ids.M_CAP) })).status).toBe(200);
+    expectAnswer(await extCall(bindHandler, ids.USER_CAP, { memberId: urnOf(ids.M_CAP) }), 200);
     await recordSeatEvidence(actor!, { organizationId: ids.ORG, memberId: ids.M_CAP, evidenceRef: 'SYNTH-SEAT-1-CAP', expiresAt: new Date(Date.now() + 30 * 86400_000).toISOString() }, w.store);
     const start = await allowance(ids.USER_CAP);
     ev.check('6c Allowance cap', 'cap account: allowance at start', { cap: 150, remaining: 150 }, { cap: start.cap, remaining: start.member_remaining_today });

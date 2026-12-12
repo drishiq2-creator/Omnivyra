@@ -14,8 +14,8 @@
  * 'transition_grace' (D-4 mechanism, inactive until the owner sets a duration).
  */
 import {
-  type AgreementCatalogue, type AgreementVersion, type ProviderEntry, getAgreementCatalogue, resolveAgreement,
-  resolveProvider, resolveProviderForEntryPoint, tpigProviderPlatform, TPIG_GENERAL_PLATFORM,
+  type AgreementCatalogue, type AgreementVersion, type ProviderCategory, type ProviderEntry, agreementKeyFor, declared, getAgreementCatalogue, isUmbrellaKey,
+  PROVIDER_CATEGORIES, resolveAgreement, resolveProvider, resolveProviderForEntryPoint, tpigProviderPlatform, TPIG_GENERAL_PLATFORM,
 } from './agreementCatalogue';
 import {
   LEDGER_UNREADABLE, type LedgerUnreadable, readCurrentPairRows, readTpigRows, TPIG_GENERAL_CAPABILITY, TPIG_PROVIDER_CAPABILITY,
@@ -42,6 +42,12 @@ export interface TpigDecision {
   graceEndsAt: string | null;
   /** Requested scopes the acceptance does not cover (material change). */
   missingScopes: readonly string[];
+  /**
+   * P1b C2: WHY a decision is 'unreadable' - 'catalogue' (the agreement catalogue could not be loaded: a broken deploy,
+   * logged at ERROR), 'ledger' (the acceptance ledger read failed) or 'internal' (anything else inside decide). The
+   * state stays 'unreadable' (503 INTEGRATION_AGREEMENT_UNREADABLE, never "accept"); this only tells them apart.
+   */
+  unreadableSource?: 'catalogue' | 'ledger' | 'internal';
 }
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -114,7 +120,7 @@ export function decideFromRows(input: {
   if (!a) return decision('agreement_unavailable', base);
   // round 32: a placeholder text is never a valid instrument, whatever its declared status
   if (a.status !== 'approved' || a.placeholder === true) return decision('draft_agreement', base);
-  if (input.rows === LEDGER_UNREADABLE || !Array.isArray(input.rows)) return decision('unreadable', base);
+  if (input.rows === LEDGER_UNREADABLE || !Array.isArray(input.rows)) return decision('unreadable', { ...base, unreadableSource: 'ledger' });
 
   const grace = () => {
     const g = input.transition ? transitionGrace(input.transition, input.now) : null;
@@ -192,26 +198,50 @@ function resolveRequestProvider(c: AgreementCatalogue, req: DecideRequest): Prov
   return null;
 }
 
+/**
+ * P1b C2: the catalogue read, narrowed so ONLY its failure is labelled 'catalogue'. A committed catalogue that cannot
+ * load is a broken deploy, not a missing acceptance: it is logged at ERROR (inside its own try - logging never decides)
+ * and answered with the existing 'unreadable' state, never a prompt to accept.
+ */
+function readCatalogueForDecision(deps: GovernanceDeps, where: string): AgreementCatalogue | null {
+  try {
+    return deps.catalogue ?? getAgreementCatalogue();
+  } catch (e) {
+    try {
+      console.error('[tpig] catalogue unreadable', JSON.stringify({ where, unreadableSource: 'catalogue', error: e instanceof Error ? e.message : String(e) }));
+    } catch { /* logging never decides */ }
+    return null;
+  }
+}
+
 /** THE decision for a provider integration. Never throws: every failure is a closed state. */
 export async function decideIntegrationAgreement(req: DecideRequest, deps: GovernanceDeps = {}): Promise<TpigDecision> {
   try {
     if (typeof req.organizationId !== 'string' || !UUID.test(req.organizationId)) return decision('tenant_unresolved');
-    const c = deps.catalogue ?? getAgreementCatalogue();
+    const c = readCatalogueForDecision(deps, 'decideIntegrationAgreement');
+    if (!c) return decision('unreadable', { providerKey: req.providerKey ?? null, unreadableSource: 'catalogue' });
     const p = resolveRequestProvider(c, req);
     if (!p) return decision('provider_unresolved', { providerKey: req.providerKey ?? null });
+    // G S3: an umbrella key ('social:all') is an agreement handle, never a platform - a bogus platform 'all'
+    // (socialProviderKey('all') = 'social:all') must not be covered by the umbrella. No wildcard.
+    if (isUmbrellaKey(c, p.key)) return decision('provider_unresolved', { providerKey: p.key });
     const a = resolveAgreement(c, p.agreementId);
-    if (!a || a.kind !== 'provider' || a.providerKey !== p.key) {
+    // P1b: a provider in an umbrella category (social, incl. community connectors) is decided under the umbrella key -
+    // ONE acceptance ('tpig:social:all') answers every provider of the category; other categories use their own key.
+    const agreementKey = agreementKeyFor(c, p);
+    if (!a || a.kind !== 'provider' || a.providerKey !== agreementKey) {
       return decision('agreement_unavailable', { providerKey: p.key, agreementId: p.agreementId });
     }
     if (a.status !== 'approved') return decideFromRows({ agreement: a, providerKey: p.key, rows: [], now: new Date(0) });
-    const rows = await readRowsForDecision(req.organizationId, TPIG_PROVIDER_CAPABILITY, tpigProviderPlatform(p.key), a, deps);
+    const rows = await readRowsForDecision(req.organizationId, TPIG_PROVIDER_CAPABILITY, tpigProviderPlatform(agreementKey), a, deps);
     const transition = req.transition && !p.immediateSuspension ? { ...req.transition, policy: req.transition.policy ?? c.transition } : null;
     return decideFromRows({
       agreement: a, providerKey: p.key, rows, requestedScopes: req.requestedScopes, transition,
       now: (deps.now ?? (() => new Date()))(),
     });
   } catch {
-    return decision('unreadable', { providerKey: req.providerKey ?? null });
+    // Anything AFTER the catalogue loaded (provider resolution, the ledger reader throwing, the decision itself).
+    return decision('unreadable', { providerKey: req.providerKey ?? null, unreadableSource: 'internal' });
   }
 }
 
@@ -219,14 +249,15 @@ export async function decideIntegrationAgreement(req: DecideRequest, deps: Gover
 export async function decideGeneralAcknowledgement(organizationId: unknown, deps: GovernanceDeps = {}): Promise<TpigDecision> {
   try {
     if (typeof organizationId !== 'string' || !UUID.test(organizationId)) return decision('tenant_unresolved');
-    const c = deps.catalogue ?? getAgreementCatalogue();
+    const c = readCatalogueForDecision(deps, 'decideGeneralAcknowledgement');
+    if (!c) return decision('unreadable', { unreadableSource: 'catalogue' });
     const a = resolveAgreement(c, c.generalAgreementId);
     if (!a || a.kind !== 'general') return decision('agreement_unavailable', { agreementId: c.generalAgreementId });
     if (a.status !== 'approved') return decideFromRows({ agreement: a, providerKey: null, rows: [], now: new Date(0) });
     const rows = await readRowsForDecision(organizationId, TPIG_GENERAL_CAPABILITY, TPIG_GENERAL_PLATFORM, a, deps);
     return decideFromRows({ agreement: a, providerKey: null, rows, now: (deps.now ?? (() => new Date()))() });
   } catch {
-    return decision('unreadable');
+    return decision('unreadable', { unreadableSource: 'internal' });
   }
 }
 
@@ -247,6 +278,97 @@ export function tpigEnforcementMode(env: Record<string, string | undefined> = pr
   } catch {
     return 'off';
   }
+}
+
+/**
+ * P1a (SN switch-on, CT decision C 2026-12-11) - enforcement PER CATEGORY. TPIG_ENFORCED_CATEGORIES is a
+ * comma-separated list of catalogue categories (PROVIDER_CATEGORIES; each token trimmed, matched EXACTLY - no case
+ * folding; unknown tokens ignored). FAIL-SAFE: unset / empty = NO category is enforced, even with
+ * TPIG_ENFORCEMENT_MODE=enforce, so setting the mode alone can never close every integration (only four agreement
+ * texts exist). A listed category takes TPIG_ENFORCEMENT_MODE; an unlisted one behaves exactly as 'off'.
+ * NOTE: 'off' for salesnav still means Sales Navigator is CLOSED (salesNavTpigCondition: not_evaluated).
+ * G F2: an unknown token is NOT silent - it is logged once per process (per configured value) at warn, with the
+ * effective set; tpigEnforcementStatus exposes the same effective configuration for an internal ops read.
+ */
+export function tpigEnforcedCategories(env: Record<string, string | undefined> = process.env): ReadonlySet<ProviderCategory> {
+  return new Set(parseEnforcedCategories(env).enforced);
+}
+
+const warnedCategoryValues = new Set<string>();
+function parseEnforcedCategories(env: Record<string, string | undefined>): { enforced: ProviderCategory[]; ignored: string[] } {
+  let raw: unknown;
+  try { raw = env.TPIG_ENFORCED_CATEGORIES; } catch { return { enforced: [], ignored: [] }; }
+  if (typeof raw !== 'string' || !raw.trim()) return { enforced: [], ignored: [] };
+  const known = new Set<string>(PROVIDER_CATEGORIES);
+  const tokens = raw.split(',').map((s) => s.trim()).filter((s) => s.length > 0);
+  const enforced = [...new Set(tokens.filter((s): s is ProviderCategory => known.has(s)))].sort();
+  const ignored = [...new Set(tokens.filter((s) => !known.has(s)))].sort();
+  if (ignored.length && !warnedCategoryValues.has(raw)) {
+    warnedCategoryValues.add(raw);
+    try {
+      console.warn('[tpig] TPIG_ENFORCED_CATEGORIES has unknown tokens (ignored)', JSON.stringify({ ignored, enforced }));
+    } catch { /* logging never decides */ }
+  }
+  return { enforced, ignored };
+}
+
+/** G F2: the effective enforcement configuration (internal / ops only - never sent to tenants). Pure; no reads. */
+export function tpigEnforcementStatus(env: Record<string, string | undefined> = process.env): {
+  mode: TpigEnforcementMode; enforcedCategories: ProviderCategory[]; ignoredTokens: string[];
+} {
+  const { enforced, ignored } = parseEnforcedCategories(env);
+  return { mode: tpigEnforcementMode(env), enforcedCategories: enforced, ignoredTokens: ignored };
+}
+
+/** The mode for ONE category: TPIG_ENFORCEMENT_MODE when the category is listed, else 'off'. Null category = 'off'. */
+export function tpigEnforcementModeFor(
+  category: string | null | undefined, env: Record<string, string | undefined> = process.env,
+): TpigEnforcementMode {
+  if (typeof category !== 'string' || !tpigEnforcedCategories(env).has(category as ProviderCategory)) return 'off';
+  return tpigEnforcementMode(env);
+}
+
+/**
+ * The KNOWN category a request belongs to, from the catalogue ONLY (pure; no ledger, no company): the resolved
+ * provider's category, else the provider key's prefix when that prefix IS a category ('salesnav:somebody' ->
+ * 'salesnav', so an unknown key in a listed category is still decided). Otherwise NULL = "cannot be placed": an
+ * unresolvable entry point, a null / blank key, a prefix that is no category - and ANY catalogue read failure (G F1:
+ * a catalogue that cannot be read never maps a request to "unlisted").
+ * G F6 - a FAILED catalogue load is deliberately not cached: the catalogue is bundled JSON (static imports in
+ * agreementCatalogue.ts, no I/O), so a failure is deterministic for the deploy and a retry is an in-memory re-parse;
+ * caching the failure would add process state without changing any answer (every request fails closed either way).
+ */
+export function tpigRequestCategory(req: Pick<DecideRequest, 'providerKey' | 'entryPoint'>, c?: AgreementCatalogue): ProviderCategory | null {
+  try {
+    const cat = c ?? getAgreementCatalogue();
+    const p = resolveRequestProvider(cat, req as DecideRequest);
+    if (p) return (PROVIDER_CATEGORIES as readonly string[]).includes(p.category) ? p.category as ProviderCategory : null;
+    if (typeof req.providerKey !== 'string' || !req.providerKey.includes(':')) return null;
+    const raw = req.providerKey.split(':')[0].trim();
+    // P1b C2b (TH-01, agreed with SN-82): the prefix goes through the catalogue's declared alias (community -> social),
+    // so an UNKNOWN community:foo is decided under 'social' (provider_unresolved, closed) when social is listed.
+    const prefix = declared(cat.categoryAliases, raw) ?? raw; // G N1: own entries only (never Object.prototype)
+    return (PROVIDER_CATEGORIES as readonly string[]).includes(prefix) ? prefix as ProviderCategory : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * The mode for ONE request, cheapest test first, so mode 'off' keeps its contract of reading NOTHING (no ledger, and
+ * no catalogue either): the global mode, then the listed categories (both env only), and only when both could enforce
+ * is the request's category resolved from the catalogue.
+ * G F1 (fail closed): a request that cannot be placed in a known category (tpigRequestCategory null, incl. a catalogue
+ * read failure) takes the GLOBAL mode - it is decided and closes (unreadable / provider_unresolved), never 'off'.
+ * Named cost: while the catalogue cannot be read and any category is listed, EVERY TPIG-wrapped integration closes
+ * (CMS/CRM too) - a committed catalogue that does not load is a broken deploy (CT 2026-12-11).
+ */
+export function tpigModeForRequest(
+  req: Pick<DecideRequest, 'providerKey' | 'entryPoint'>, c?: AgreementCatalogue, env: Record<string, string | undefined> = process.env,
+): TpigEnforcementMode {
+  if (tpigEnforcementMode(env) === 'off' || tpigEnforcedCategories(env).size === 0) return 'off';
+  const category = tpigRequestCategory(req, c);
+  return category === null ? tpigEnforcementMode(env) : tpigEnforcementModeFor(category, env);
 }
 
 export class TpigAgreementRequired extends Error {
@@ -272,7 +394,8 @@ export async function assertIntegrationAgreement(
   req: DecideRequest,
   deps: GovernanceDeps & { env?: Record<string, string | undefined>; log?: (line: Record<string, unknown>) => void } = {},
 ): Promise<AssertResult> {
-  const mode = tpigEnforcementMode(deps.env);
+  // P1a: the mode of THIS request's category (unlisted -> 'off': nothing is read, nothing refused).
+  const mode = tpigModeForRequest(req, deps.catalogue, deps.env);
   if (mode === 'off') return { mode, decision: null };
   const d = await decideIntegrationAgreement(req, deps);
   if (mode === 'observe') {

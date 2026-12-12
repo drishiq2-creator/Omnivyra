@@ -55,7 +55,7 @@ const setup = (over: { providerAuthorisation?: { extension: boolean; playwright:
   const pa = over.providerAuthorisation ?? { extension: false, playwright: false };
   return {
     transport: 'extension', ack: { version: 'v1', textSha256: 'x', text: 't', status: 'final' }, acked: true, gate: { allowed: false, reason: 'legal' }, bound: true,
-    readiness: { providerAuthorisation: pa, customerAgreement: { notice: { wordingStatus: 'final', accepted: true }, providerAgreement: 'approved' },
+    readiness: { providerAuthorisation: pa, customerAgreement: { acceptance: 'accepted', providerAgreement: 'approved' },
       engines: { chrome: { status: 'unavailable', reasons: [] }, playwright: { status: 'unavailable', reasons: [] } } },
     eligibility: {
       signals: { omnivyraUser: 'present', companyMembership: 'active', linkedinOAuth: 'connected', providerIdentity: 'bound',

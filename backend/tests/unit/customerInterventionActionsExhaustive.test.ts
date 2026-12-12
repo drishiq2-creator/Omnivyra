@@ -17,8 +17,9 @@ import { EXTENSION_INELIGIBLE_REASONS } from '../../services/sessionAvailability
 const SELECTION_FALLBACK = ['unreadable'];
 /** Closed gate / governance reasons that reach `extension:<why>` when ONLY the extension gate is closed. */
 const GATE_REASONS = [
-  'tenant_flag_off:salesnav_extension_enabled', 'flag_unreadable:salesnav_extension_enabled', 'ack_missing',
-  'ack_text_changed', 'ack_unreadable', 'gate_unreadable', 'tpig_agreement:unreadable', 'tpig_agreement:not_evaluated',
+  'tenant_flag_off:salesnav_extension_enabled', 'flag_unreadable:salesnav_extension_enabled',
+  // SN switch-on P2 (CT D1 2026-12-11), NAMED CONTRACT CHANGE: the gate reasons are tpig_agreement:<state> (was ack_*)
+  'tpig_agreement:required', 'tpig_agreement:superseded', 'gate_unreadable', 'tpig_agreement:unreadable', 'tpig_agreement:not_evaluated',
   'tpig_agreement:missing',
 ];
 /** Playwright's reasons (Omnivyra's to fix - never the customer's action); they always FOLLOW an extension token. */

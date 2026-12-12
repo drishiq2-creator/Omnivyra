@@ -5,7 +5,7 @@
  * Sources (all existing; no new server read):
  *   - the extension's own status report (requestProductExtensionStatus('salesnav')) - step 1;
  *   - GET /api/salesnav/setup (requireTenantAccess = live membership; setup.readiness from
- *     backend/services/salesNav/readiness.ts; setup.acked / setup.ack = the LinkedIn notice; setup.bound) - steps 2, 5, 7, 8;
+ *     backend/services/salesNav/readiness.ts; setup.bound (P2: no notice acknowledgement)) - steps 2, 5, 7, 8;
  *   - GET /api/integration-governance/agreements (TPIG catalogue view + the central TPIG decision for
  *     salesnav:linkedin_sales_navigator + the server's Company Admin answer) - steps 3, 4;
  *   - the Agent B account signal (readinessTypes.ts), or ACCOUNT_SIGNAL_NOT_PROVIDED - steps 5, 6.
@@ -108,8 +108,8 @@ export function sameOmnivyraUser(extensionUserId: unknown, currentUserId: unknow
 export const ENGINE_REASON_TEXT: Record<SalesNavReadinessReason, string> = {
   legal_not_cleared: "Omnivyra has not completed its legal review of LinkedIn's terms for this use.",
   tenant_flag_off: 'Sales Navigator is not switched on for your company.',
-  notice_not_accepted: 'The LinkedIn notice has not been accepted for your company.',
-  notice_not_final: "The LinkedIn notice is still awaiting Omnivyra's legal approval, so it cannot be relied on yet.",
+  notice_not_accepted: 'Your company has not accepted the Sales Navigator agreement.',
+  notice_not_final: "The Sales Navigator agreement is still awaiting Omnivyra's legal approval, so it cannot be relied on yet.",
   gate_not_checked: "Omnivyra couldn't check whether this is enabled right now.",
   governance_off: "Omnivyra's integration-agreement controls are not switched on yet.",
   provider_agreement_draft: 'The Sales Navigator integration agreement is still a draft awaiting legal review.',
@@ -129,7 +129,7 @@ export const STATUS_LABEL: Record<OnboardingStepStatus, string> = {
 };
 
 const NOT_YET_VERIFIABLE_TEXT: Record<NotYetVerifiableReason, string> = {
-  seat_not_recorded: 'Omnivyra has no Sales Navigator seat on record for this account (a LinkedIn sign-in does not prove a subscription). Until an Omnivyra Super Admin records the seat, submission stays closed.',
+  seat_not_recorded: 'Omnivyra has no Sales Navigator seat on record for this account (a LinkedIn sign-in does not prove a subscription). Until your Company Admin attests the seat (Team seats), submission stays closed.',
   no_supported_mechanism: 'Omnivyra cannot yet verify a Sales Navigator subscription. A LinkedIn sign-in does not prove one, and there is no approved way to check it yet, so submission stays closed.',
   legal_stop: 'Checking this would read a LinkedIn page, which stays off until LinkedIn permission and Omnivyra\'s legal clearance are in place.',
   no_account_associated: 'There is nothing to check until a Sales Navigator account is associated.',
@@ -151,7 +151,6 @@ const NOT_ELIGIBLE_TEXT: Record<'free_account' | 'subscription_expired' | 'ident
 };
 
 const MEMBERSHIP_STOP_CODES = new Set(['MEMBERSHIP_REMOVED', 'COMPANY_SUSPENDED']);
-const NOTICE_FINAL = new Set(['final', 'approved']);
 
 // -- builder ------------------------------------------------------------------------------------------------------
 
@@ -271,20 +270,17 @@ function acceptedStep(i: OnboardingInput, presented: Draft, adminView: boolean |
     ? 'Read the agreement, confirm your authority, and accept it for your company.'
     : 'Ask a Company Admin of your company to review and accept it.';
 
-  // the LinkedIn notice (restrictionAck) is part of the same consent: required by the Sales Navigator gate
-  const setup = i.setup.state === 'ok' ? i.setup.setup : null;
-  const noticeFinal = !!setup && NOTICE_FINAL.has(String(setup.ack?.status ?? ''));
-  const noticeLine = !setup ? null
-    : !noticeFinal ? 'The LinkedIn notice is a draft awaiting legal review, so it cannot be acknowledged yet.'
-      : setup.acked === true ? 'Your company has acknowledged the LinkedIn notice.'
-        : setup.acked === null ? "We couldn't check the LinkedIn notice acknowledgement."
-          : 'Your company has not acknowledged the LinkedIn notice yet.';
+  // SN switch-on P2 (CT D1 2026-12-11): the LinkedIn notice acknowledgement is RETIRED - the SN agreement decision below
+  // is the one acceptance the gate needs.
 
   let agreementBlock: Draft | null = null;
   switch (d.state) {
     case 'current':
     case 'current_immaterial_update':
+      break;
+    // G N-c (P2c3): grace is NOT complete - a newer version awaits acceptance, and the gate never opens on grace (S2)
     case 'transition_grace':
+      agreementBlock = block('action_needed', `A newer version of the Sales Navigator agreement needs your company's acceptance${d.graceEndsAt ? ` (by ${d.graceEndsAt.slice(0, 10)})` : ''}.`, acceptNext, 'customer', acceptAction);
       break;
     case 'required':
       agreementBlock = block('action_needed', 'Your company has not accepted the Sales Navigator agreement.', acceptNext, 'customer', acceptAction);
@@ -304,15 +300,10 @@ function acceptedStep(i: OnboardingInput, presented: Draft, adminView: boolean |
     default:
       agreementBlock = block('unavailable', 'The Sales Navigator agreement cannot be accepted right now.', null, 'omnivyra_admin');
   }
-  if (agreementBlock) return { ...agreementBlock, detail: noticeLine ? [noticeLine] : [] };
+  if (agreementBlock) return agreementBlock;
 
   const acceptedLine = `Your company accepted version ${d.acceptedVersion ?? '?'}${d.acceptedAt ? ` on ${d.acceptedAt.slice(0, 10)}` : ''}.`;
-  if (!setup || setup.acked !== true || !noticeFinal) {
-    if (setup && setup.acked === null) return block('unknown', "We couldn't check the LinkedIn notice acknowledgement.", 'Reload the page to try again.', 'customer', null, [acceptedLine]);
-    return block(noticeFinal ? 'action_needed' : 'unavailable', noticeLine ?? 'The LinkedIn notice has not been acknowledged.',
-      noticeFinal ? 'Acknowledge the LinkedIn notice on this page when it is offered.' : null, noticeFinal ? 'customer' : 'omnivyra_admin', null, [acceptedLine]);
-  }
-  return pass('complete', [acceptedLine, noticeLine as string], 'customer');
+  return pass('complete', [acceptedLine], 'customer');
 }
 
 function associationStep(i: OnboardingInput, account: SalesNavAccountReadinessSignal, provided: boolean): Draft {
@@ -348,16 +339,17 @@ function subscriptionStep(account: SalesNavAccountReadinessSignal): Draft {
     case 'verified': return pass('complete', [`Sales Navigator subscription verified${s.verifiedAt ? ` on ${s.verifiedAt.slice(0, 10)}` : ''}.`], 'customer');
     case 'not_eligible':
       if (s.reason === 'subscription_expired') {
-        return block('action_needed', NOT_ELIGIBLE_TEXT[s.reason], 'Ask your Omnivyra Super Admin to renew your Sales Navigator seat record.', 'omnivyra_admin');
+        return block('action_needed', NOT_ELIGIBLE_TEXT[s.reason], 'Ask your Company Admin to renew the Sales Navigator seat attestation for your account (Team seats).', 'company_admin');
       }
       return block('action_needed', NOT_ELIGIBLE_TEXT[s.reason], s.reason === 'consent_withdrawn' ? 'A Company Admin must accept the agreement again.' : 'Use a LinkedIn account with an active Sales Navigator subscription.', 'customer');
     case 'not_yet_verifiable': {
-      // integration 2026-12-04: every step that is not met says WHO acts and HOW
+      // integration 2026-12-04: every step that is not met says WHO acts and HOW. Walk gap 6 (CT 2026-12-12): 060 -
+      // the company's Company Admin attests the seat (Team seats); an Omnivyra Super Admin can still record evidence
       if (s.reason === 'seat_not_recorded') {
-        return block('not_yet_verifiable', NOT_YET_VERIFIABLE_TEXT[s.reason], 'Ask your Omnivyra Super Admin to record your Sales Navigator seat.', 'omnivyra_admin');
+        return block('not_yet_verifiable', NOT_YET_VERIFIABLE_TEXT[s.reason], 'Ask your Company Admin to attest your Sales Navigator seat (Team seats).', 'company_admin');
       }
       if (s.reason === 'no_account_associated') {
-        return block('not_yet_verifiable', NOT_YET_VERIFIABLE_TEXT[s.reason], 'Associate your Sales Navigator account first (Sales Navigator account association); then ask your Omnivyra Super Admin to record its seat.', 'customer');
+        return block('not_yet_verifiable', NOT_YET_VERIFIABLE_TEXT[s.reason], 'Associate your Sales Navigator account first (Sales Navigator account association); then ask your Company Admin to attest its seat (Team seats).', 'customer');
       }
       const actor: OnboardingActor = s.reason === 'signal_not_provided' ? 'omnivyra_admin' : 'external_provider';
       return block('not_yet_verifiable', NOT_YET_VERIFIABLE_TEXT[s.reason], null, actor);
@@ -396,7 +388,7 @@ function engineStep(i: OnboardingInput): Draft {
   const reasons = Array.from(new Set([...e.chrome.reasons, ...e.playwright.reasons]));
   const first = reasons[0];
   return block('unavailable', reasons.map((r) => ENGINE_REASON_TEXT[r] ?? 'Not available right now.').join(' '),
-    first === 'notice_not_accepted' ? 'Acknowledge the LinkedIn notice when it is offered.' : null, first ? REASON_ACTOR[first] ?? 'omnivyra_admin' : 'omnivyra_admin', null, perEngine);
+    first === 'notice_not_accepted' ? 'A Company Admin accepts the Sales Navigator agreement in Sales Navigator settings.' : null, first ? REASON_ACTOR[first] ?? 'omnivyra_admin' : 'omnivyra_admin', null, perEngine);
 }
 
 const META: Record<OnboardingStepId, { title: string; purpose: string }> = {

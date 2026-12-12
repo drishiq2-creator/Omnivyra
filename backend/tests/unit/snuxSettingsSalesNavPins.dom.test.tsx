@@ -46,14 +46,13 @@ const BOB = 'bbbbbbbb-2222-4333-8444-555555555555';
 const USER = 'cccccccc-0000-4000-8000-00000000000c';
 const TS = '2026-12-03T10:15:00.000Z';
 const json = (status: number, body: unknown) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
-const ACK = { version: 'n-1', textSha256: 'a'.repeat(64), text: 'LinkedIn may restrict accounts. Exact notice text.', status: 'final' };
 const STOP_READINESS = {
   providerAuthorisation: { extension: false, playwright: false },
-  customerAgreement: { notice: { wordingStatus: 'placeholder', accepted: false }, providerAgreement: 'draft' },
+  customerAgreement: { acceptance: 'not_evaluated', providerAgreement: 'draft' },
   engines: { chrome: { status: 'unavailable', reasons: ['legal_not_cleared'] }, playwright: { status: 'unavailable', reasons: ['legal_not_cleared'] } },
 };
 const setup = (gate: { allowed: boolean; reason: string }, over: Record<string, unknown> = {}) =>
-  ({ transport: 'extension', ack: ACK, acked: true, gate, bound: false, readiness: STOP_READINESS, ...over });
+  ({ transport: 'extension', gate, bound: false, readiness: STOP_READINESS, ...over });
 const OPEN = { allowed: true, reason: 'cleared' };
 const LEGAL_STOP = { allowed: false, reason: 'legal_not_cleared' };
 const notSignedIn = { detected: true, readable: true, version: '1.0.7', runtimeId: 'r', auth: { isAuthenticated: false, orgId: null, userId: null }, signedOut: null };
@@ -140,7 +139,7 @@ describe('UAT-17: pairing from the settings page\'s one sign-in (Browser extensi
     expect(note).not.toHaveTextContent("couldn't sign in. Please try again.");
   });
   it('under the LEGAL stop the settings sign-in is still offered (Omnivyra\'s own infrastructure) and nothing is redeemed unasked', async () => {
-    serve({ 'GET /api/salesnav/setup': json(200, setup(LEGAL_STOP, { acked: false })) });
+    serve({ 'GET /api/salesnav/setup': json(200, setup(LEGAL_STOP)) });
     renderSettings({ probe: async () => notSignedIn });
     expect(await within(screen.getByTestId('sn-settings-extension')).findByTestId('readiness-pair')).toBeInTheDocument();
     expect(claims()).toHaveLength(0);
@@ -150,82 +149,32 @@ describe('UAT-17: pairing from the settings page\'s one sign-in (Browser extensi
 
 // -- the LinkedIn notice (moved from the operational page) -----------------------------------------------------------
 
-describe('the LinkedIn notice is acknowledged in the Customer agreement section (#sn-customer-agreement)', () => {
-  it('shows the EXACT text; Accept needs the checkbox; records the SHOWN version + hash; then re-reads /setup', async () => {
-    let acked = false;
-    serve({
-      'GET /api/salesnav/setup': () => json(200, setup({ allowed: false, reason: 'ack_missing' }, { acked })),
-      'POST /api/salesnav/ack': () => { acked = true; return json(200, {}); },
-    });
-    renderSettings({ probe: async () => notSignedIn, isCompanyAdmin: true });
-    const section = screen.getByTestId('sn-settings-agreement');
-    expect(section).toHaveAttribute('id', 'sn-customer-agreement');
-    expect(await within(section).findByTestId('ack-text')).toHaveTextContent(ACK.text);
-    const accept = within(section).getByRole('button', { name: 'Accept' });
-    expect(accept).toBeDisabled();
-    fireEvent.click(within(section).getByRole('checkbox'));
-    fireEvent.click(accept);
-    await waitFor(() => expect(calls('/api/salesnav/ack', 'POST')).toHaveLength(1));
-    const [url, init] = calls('/api/salesnav/ack', 'POST')[0];
-    expect(url).toBe(`/api/salesnav/ack?companyId=${A}`);
-    expect(JSON.parse((init as { body: string }).body)).toEqual({ transport: 'extension', shownVersion: ACK.version, shownTextSha256: ACK.textSha256 });
-    await waitFor(() => expect(calls('/api/salesnav/setup').length).toBeGreaterThanOrEqual(2));
-    await waitFor(() => expect(screen.queryByTestId('ack-panel')).toBeNull());       // accepted -> no longer offered
-  });
-  it('SN B1: a NON-admin sees the notice and "Your Company Admin completes this step" - never the checkbox or Accept', async () => {
-    serve({ 'GET /api/salesnav/setup': json(200, setup({ allowed: false, reason: 'ack_missing' }, { acked: false })) });
-    renderSettings({ probe: async () => notSignedIn, isCompanyAdmin: false });
-    const panel = await screen.findByTestId('ack-panel');
-    // the scenario EXISTS: the notice is offered (not accepted, legal open) and its text is shown
-    expect(within(panel).getByTestId('ack-text')).toHaveTextContent(ACK.text);
-    expect(within(panel).getByTestId('ack-admin-only')).toHaveTextContent('Your Company Admin completes this step.');
-    expect(within(panel).queryByRole('button', { name: 'Accept' })).toBeNull();
-    expect(within(panel).queryByRole('checkbox')).toBeNull();
-    expect(calls('/api/salesnav/ack', 'POST')).toHaveLength(0);
-  });
-  it('G B-1 RED-FIRST: a viewer who sees admin controls (e.g. a platform Super Admin) but is NOT a Company Admin is never offered Accept', async () => {
-    serve({ 'GET /api/salesnav/setup': json(200, setup({ allowed: false, reason: 'ack_missing' }, { acked: false })) });
-    renderSettings({ probe: async () => notSignedIn, isCompanyAdmin: true, canAcceptCompanyAgreements: false });
-    const panel = await screen.findByTestId('ack-panel');
-    expect(within(panel).getByTestId('ack-text')).toHaveTextContent(ACK.text);          // the scenario exists: offered
-    expect(within(panel).getByTestId('ack-admin-only')).toHaveTextContent('Your Company Admin completes this step.');
-    expect(within(panel).queryByRole('button', { name: 'Accept' })).toBeNull();
-    expect(within(panel).queryByRole('checkbox')).toBeNull();
-  });
-  it('acceptance unreadable ->"couldn\'t check", NO Accept (never "not accepted")', async () => {
-    serve({ 'GET /api/salesnav/setup': json(200, setup(OPEN, { acked: null })) });
-    renderSettings({ probe: async () => notSignedIn });
-    const panel = await screen.findByTestId('ack-panel');
-    expect(panel).toHaveTextContent("We couldn't check whether you've already accepted this notice");
-    expect(within(panel).queryByRole('button', { name: 'Accept' })).toBeNull();
-  });
-  it('a text that changed while being read says so', async () => {
-    serve({
-      'GET /api/salesnav/setup': json(200, setup({ allowed: false, reason: 'ack_missing' }, { acked: false })),
-      'POST /api/salesnav/ack': json(409, { error: 'ACK_TEXT_STALE' }),
-    });
-    renderSettings({ probe: async () => notSignedIn, isCompanyAdmin: true });
-    const panel = await screen.findByTestId('ack-panel');
-    fireEvent.click(within(panel).getByRole('checkbox'));
-    fireEvent.click(within(panel).getByRole('button', { name: 'Accept' }));
-    expect(await screen.findByText('The notice changed while you were reading it. Please read the new text.')).toBeInTheDocument();
-  });
-  it.each([['not accepted', false], ['accepted', true], ['unreadable', null]])('under the LEGAL stop (%s) the notice is never offered', async (_n, acked) => {
-    serve({ 'GET /api/salesnav/setup': json(200, setup(LEGAL_STOP, { acked })) });
-    renderSettings({ probe: async () => notSignedIn });
-    await waitFor(() => expect(calls('/api/salesnav/setup')).toHaveLength(1));
-    await screen.findByTestId('sn-settings-agreement');
-    await act(async () => { await Promise.resolve(); });
+// SN switch-on P2 commit 2 (CT D1 2026-12-11) - NAMED CONTRACT CHANGE: the LinkedIn notice acknowledgement panel is
+// RETIRED (POST /ack answers 410). Was: the exact notice text, a checkbox, Accept, POST /ack with the shown version + hash.
+// Now the Customer agreement section offers ONLY the SN agreement (SalesNavAgreementPanel) - never the notice.
+describe('the retired LinkedIn notice is never offered in the Customer agreement section (#sn-customer-agreement)', () => {
+  const noNotice = () => {
     expect(screen.queryByTestId('ack-panel')).toBeNull();
     expect(screen.queryByTestId('ack-text')).toBeNull();
-    expect(screen.queryByRole('button', { name: 'Accept' })).toBeNull();
-  });
-  it('CONTROL: already accepted -> nothing offered', async () => {
-    serve({ 'GET /api/salesnav/setup': json(200, setup(OPEN, { acked: true })) });
-    renderSettings({ probe: async () => notSignedIn });
-    await waitFor(() => expect(calls('/api/salesnav/setup')).toHaveLength(1));
+    expect(screen.queryByTestId('ack-admin-only')).toBeNull();
+    expect(screen.queryByText(/LinkedIn notice/)).toBeNull();
+    expect(calls('/api/salesnav/ack', 'POST')).toHaveLength(0);
+  };
+  it.each([
+    ['agreement not accepted, Company Admin', { allowed: false, reason: 'tpig_agreement:required' }, true],
+    ['agreement not accepted, member', { allowed: false, reason: 'tpig_agreement:required' }, false],
+    ['agreement unreadable', { allowed: false, reason: 'tpig_agreement:unreadable' }, true],
+    ['open gate', OPEN, true],
+    ['legal stop', LEGAL_STOP, true],
+  ])('%s: the section exists, the notice panel does not, nothing posts to /ack', async (_n, gate, isCompanyAdmin) => {
+    serve({ 'GET /api/salesnav/setup': json(200, setup(gate)) });
+    renderSettings({ probe: async () => notSignedIn, isCompanyAdmin });
+    // the scenario EXISTS: the Customer agreement section is rendered (where the notice panel used to be)
+    const section = await screen.findByTestId('sn-settings-agreement');
+    expect(section).toHaveAttribute('id', 'sn-customer-agreement');
+    await waitFor(() => expect(calls('/api/salesnav/setup').length).toBeGreaterThanOrEqual(1));
     await act(async () => { await Promise.resolve(); });
-    expect(screen.queryByTestId('ack-panel')).toBeNull();
+    noNotice();
   });
 });
 

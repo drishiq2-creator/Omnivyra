@@ -24,7 +24,7 @@ const SHA = 'c'.repeat(64);
 
 const STOP_READINESS = {
   providerAuthorisation: { extension: false, playwright: false },
-  customerAgreement: { notice: { wordingStatus: 'placeholder', accepted: false }, providerAgreement: 'draft' as const },
+  customerAgreement: { acceptance: 'not_evaluated', providerAgreement: 'draft' as const },
   engines: {
     chrome: { status: 'unavailable' as const, reasons: ['legal_not_cleared', 'governance_off', 'provider_agreement_draft'] as never[] },
     playwright: { status: 'unavailable' as const, reasons: ['legal_not_cleared', 'browser_login_disabled', 'governance_off', 'provider_agreement_draft'] as never[] },
@@ -32,7 +32,7 @@ const STOP_READINESS = {
 };
 const CLEARED_READINESS = {
   providerAuthorisation: { extension: true, playwright: false },
-  customerAgreement: { notice: { wordingStatus: 'final', accepted: true }, providerAgreement: 'approved' as const },
+  customerAgreement: { acceptance: 'accepted', providerAgreement: 'approved' as const },
   engines: {
     chrome: { status: 'decided_at_submission' as const, reasons: [] as never[] },
     playwright: { status: 'unavailable' as const, reasons: ['legal_not_cleared', 'browser_login_disabled'] as never[] },
@@ -123,7 +123,6 @@ describe('submission (step 9) opens ONLY when every mandatory step passes', () =
     ['agreement not accepted', 'agreement_accepted', (i) => ({ ...i, governance: governanceOf('required') })],
     ['acceptance withdrawn', 'agreement_accepted', (i) => ({ ...i, governance: governanceOf('withdrawn') })],
     ['acceptance superseded', 'agreement_accepted', (i) => ({ ...i, governance: governanceOf('superseded') })],
-    ['LinkedIn notice not acknowledged', 'agreement_accepted', (i) => ({ ...i, setup: setupOf(CLEARED_READINESS, { acked: false }) })],
     ['account not associated', 'account_association', (i) => ({ ...i, account: { ...GREEN_ACCOUNT, association: { state: 'not_associated' } } })],
     ['account association revoked', 'account_association', (i) => ({ ...i, account: { ...GREEN_ACCOUNT, association: { state: 'refused', reason: 'revoked' } } })],
     ['subscription not verifiable (no signal)', 'subscription_eligibility', (i) => ({ ...i, account: { ...GREEN_ACCOUNT, subscription: ACCOUNT_SIGNAL_NOT_PROVIDED.subscription } })],
@@ -184,6 +183,44 @@ describe("today's posture (legal/provider stop): honest, actionable, nothing mis
   });
 });
 
+// SN switch-on P2 commit 2 (CT D1 2026-12-11) - NAMED CONTRACT CHANGE: the LinkedIn-restriction acknowledgement is
+// RETIRED (POST /ack -> 410); the SN agreement is the one acceptance. It was the MUTATION row "LinkedIn notice not
+// acknowledged -> agreement_accepted fails"; it is now the opposite: the agreement step does not read the notice at all.
+// G N-c (P2c3): an acceptance in transition_grace is NOT complete - a newer version awaits acceptance (the classifier's
+// 'changed'; the gate never opens on grace, G S2). Control: current completes.
+describe('G N-c: transition_grace is never "complete"', () => {
+  it('grace -> agreement_accepted action_needed (accept the newer version), submission closed', () => {
+    const steps = buildOnboardingSteps({ ...green(), governance: governanceOf('transition_grace', { decision: decisionOf('transition_grace', { graceEndsAt: '2027-04-01T00:00:00.000Z' }) }) });
+    const s = byId(steps).agreement_accepted;
+    expect(s.status).toBe('action_needed');
+    expect(s.whyUnavailable).toMatch(/newer version/i);
+    expect(s.whyUnavailable).toMatch(/2027-04-01/);
+    expect(submissionEnabled(steps)).toBe(false);
+  });
+  it('CONTROL: current -> complete', () => {
+    expect(byId(buildOnboardingSteps(green())).agreement_accepted.status).toBe('complete');
+  });
+});
+
+describe('the retired LinkedIn notice acknowledgement no longer gates the agreement step', () => {
+  it.each([
+    ['not acknowledged', { acked: false }],
+    ['acknowledgement unreadable', { acked: null }],
+    ['a PLACEHOLDER notice', { acked: false, ack: { version: 'p0', textSha256: SHA, text: 'PLACEHOLDER', status: 'placeholder' } }],
+  ])('notice %s + agreement accepted -> agreement_accepted complete, submission open, no notice line', (_l, over) => {
+    const steps = buildOnboardingSteps({ ...green(), setup: setupOf(CLEARED_READINESS, over) });
+    const s = byId(steps);
+    expect(s.agreement_accepted.status).toBe('complete');
+    expect(JSON.stringify(s.agreement_accepted)).not.toMatch(/LinkedIn notice/i);
+    expect(submissionEnabled(steps)).toBe(true);
+  });
+  it('CONTROL: the agreement itself still gates (not accepted -> action_needed, submission closed)', () => {
+    const steps = buildOnboardingSteps({ ...green(), governance: governanceOf('required'), setup: setupOf(CLEARED_READINESS, { acked: true }) });
+    expect(byId(steps).agreement_accepted.status).toBe('action_needed');
+    expect(submissionEnabled(steps)).toBe(false);
+  });
+});
+
 describe('SEPARATE controls: one never satisfies another', () => {
   it('an accepted agreement does NOT satisfy provider authorisation', () => {
     const i = green();
@@ -207,26 +244,47 @@ describe('SEPARATE controls: one never satisfies another', () => {
   });
 });
 
-describe('integration 2026-12-04: subscription eligibility names WHO acts and HOW (Agent C Super Admin seat evidence)', () => {
+describe('walk gap 6 (CT 2026-12-12, NAMED copy + actor change): the seat is attested by YOUR COMPANY ADMIN (060 Team seats), not "your Omnivyra Super Admin"', () => {
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { stepResponsibility } = require('../../../components/prospects/salesnav/onboarding/stepResponsibility');
+  // eslint-disable-next-line @typescript-eslint/no-var-requires
+  const { operationalPrerequisites } = require('../../../components/prospects/salesnav/request/operationalReadiness');
   const sub = (subscription: unknown) => byId(buildOnboardingSteps({ ...green(), account: { association: { state: 'associated', accountLabel: null }, subscription } as never })).subscription_eligibility;
-  it('no seat recorded -> "Ask your Omnivyra Super Admin to record your Sales Navigator seat." (Omnivyra acts)', () => {
+  const line = (s: OnboardingStep) => (operationalPrerequisites([s]) as Array<{ responsible: string }>)[0];
+  it('no seat recorded -> "Ask your Company Admin to attest your Sales Navigator seat (Team seats)." (the Company Admin acts)', () => {
     const s = sub({ state: 'not_yet_verifiable', reason: 'seat_not_recorded' });
     expect(s.status).toBe('not_yet_verifiable');
-    expect(s.nextAction).toBe('Ask your Omnivyra Super Admin to record your Sales Navigator seat.');
-    expect(s.actor).toBe('omnivyra_admin');
+    expect(s.nextAction).toBe('Ask your Company Admin to attest your Sales Navigator seat (Team seats).');
+    expect(s.whyUnavailable).toMatch(/Until your Company Admin attests the seat \(Team seats\), submission stays closed\./);
+    expect(s.actor).toBe('company_admin');
+    expect(stepResponsibility(s).party).toBe('company_admin');
+    expect(line(s).responsible).toBe('company_admin');
   });
-  it('an expired seat record -> renew, by the Super Admin', () => {
+  it('an expired seat record -> the Company Admin renews the attestation', () => {
     const s = sub({ state: 'not_eligible', reason: 'subscription_expired' });
-    expect(s.nextAction).toBe('Ask your Omnivyra Super Admin to renew your Sales Navigator seat record.');
-    expect(s.actor).toBe('omnivyra_admin');
+    expect(s.nextAction).toBe('Ask your Company Admin to renew the Sales Navigator seat attestation for your account (Team seats).');
+    expect(s.actor).toBe('company_admin');
+    expect(stepResponsibility(s).party).toBe('company_admin');
+    expect(line(s).responsible).toBe('company_admin');
   });
-  it('no account yet -> associate first, then the Super Admin records the seat (the customer acts first)', () => {
+  it('no account yet -> associate first (the customer acts first), then the Company Admin attests', () => {
     const s = sub({ state: 'not_yet_verifiable', reason: 'no_account_associated' });
-    expect(s.nextAction).toMatch(/^Associate your Sales Navigator account first/);
+    expect(s.nextAction).toBe('Associate your Sales Navigator account first (Sales Navigator account association); then ask your Company Admin to attest its seat (Team seats).');
     expect(s.actor).toBe('customer');
   });
-  it('CONTROL: a verified seat passes', () => {
+  it('no seat step names an Omnivyra Super Admin as the one who records the seat', () => {
+    for (const subscription of [{ state: 'not_yet_verifiable', reason: 'seat_not_recorded' }, { state: 'not_eligible', reason: 'subscription_expired' },
+      { state: 'not_yet_verifiable', reason: 'no_account_associated' }]) {
+      const s = sub(subscription);
+      expect(`${s.whyUnavailable} ${s.nextAction}`).not.toMatch(/Super Admin/);
+    }
+  });
+  it('CONTROL: a verified seat passes; a free account stays the customer\'s own action', () => {
     expect(sub({ state: 'verified', verifiedAt: '2026-12-03T11:00:00.000Z' }).status).toBe('complete');
+    const free = sub({ state: 'not_eligible', reason: 'free_account' });
+    expect(free.actor).toBe('customer');
+    expect(stepResponsibility(free).party).toBe('customer');
+    expect(line(free).responsible).toBe('you');
   });
 });
 

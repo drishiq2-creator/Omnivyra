@@ -60,14 +60,14 @@ import { loadAgreementCatalogue, parseAgreement } from '../../services/tpig/agre
 import { registerSignedDocumentUrlProvider } from '../../services/tpig/documentUrlProvider';
 import { __resetPostCommitHooksForTests, registerPostCommitHook } from '../../services/tpig/postCommitHooks';
 
-const linkedin = (version = 'v1', body = 'Synthetic LinkedIn test text.') => ({
-  agreementId: 'provider-social-linkedin', kind: 'provider', providerKey: 'social:linkedin', version, status: 'approved',
-  publishedAt: '2027-03-01T00:00:00.000Z', material: true, title: 'LinkedIn test agreement',
+const hubspot = (version = 'v1', body = 'Synthetic HubSpot test text.') => ({
+  agreementId: 'provider-crm-hubspot', kind: 'provider', providerKey: 'crm:hubspot', version, status: 'approved',
+  publishedAt: '2027-03-01T00:00:00.000Z', material: true, title: 'HubSpot test agreement',
   sections: [{ heading: 'Synthetic', body }], scopes: ['openid'],
 });
 const general = { agreementId: 'tpig-general', kind: 'general', providerKey: null, version: 'g1', status: 'approved',
   publishedAt: '2027-03-01T00:00:00.000Z', material: true, title: 'General test', sections: [{ heading: 'S', body: 'Synthetic.' }], scopes: [] };
-const buildCat = (li = linkedin()) =>
+const buildCat = (li = hubspot()) =>
   loadAgreementCatalogue(catalogueJson as never, [general, li] as never);
 
 type Res = { statusCode?: number; body?: Record<string, unknown> };
@@ -82,9 +82,9 @@ function call(h: unknown, method: string, query: Record<string, unknown>, body?:
 }
 
 const acceptBody = (over: Record<string, unknown> = {}) => {
-  const a = parseAgreement(linkedin() as never);
+  const a = parseAgreement(hubspot() as never);
   return {
-    kind: 'provider', providerKey: 'social:linkedin', shownVersion: a.version, shownTextSha256: a.textSha256,
+    kind: 'provider', providerKey: 'crm:hubspot', shownVersion: a.version, shownTextSha256: a.textSha256,
     legalCompanyName: 'Synthetic Co Ltd', authorityConfirmed: true, acceptedByName: 'Ada Admin', timezone: 'Europe/London',
     idempotencyKey: 'test-key-0001', ...over,
   };
@@ -138,7 +138,7 @@ describe('gate: TPIG_ACCEPTANCE_ENABLED must be exactly "true"', () => {
     if (v === undefined) delete process.env[ENV_KEY]; else process.env[ENV_KEY] = v;
     const a = await acceptAs(ADMIN_A, ORG_A);
     mockUser = MEMBER_A;
-    const r = await call(requestHandler, 'POST', { companyId: ORG_A }, { providerKey: 'social:linkedin' });
+    const r = await call(requestHandler, 'POST', { companyId: ORG_A }, { providerKey: 'crm:hubspot' });
     mockUser = ADMIN_A;
     const w = await call(withdrawHandler, 'POST', { companyId: ORG_A }, { consentRecordId: '99999999-9999-4999-8999-999999999999' });
     expect([a.statusCode, r.statusCode, w.statusCode]).toEqual([404, 404, 404]);
@@ -231,10 +231,10 @@ describe('accept', () => {
 describe('request from admins', () => {
   it('a non-admin member can request: one pending row, every active COMPANY_ADMIN/ADMIN of THAT company notified', async () => {
     mockUser = MEMBER_A;
-    const r = await call(requestHandler, 'POST', { companyId: ORG_A }, { providerKey: 'social:linkedin', organizationId: ORG_B });
+    const r = await call(requestHandler, 'POST', { companyId: ORG_A }, { providerKey: 'crm:hubspot', organizationId: ORG_B });
     expect(r.statusCode).toBe(201);
     expect(mockDb.tables.integration_agreement_requests).toHaveLength(1);
-    expect(mockDb.tables.integration_agreement_requests[0]).toMatchObject({ organization_id: ORG_A, requested_by: MEMBER_A, provider_key: 'social:linkedin' });
+    expect(mockDb.tables.integration_agreement_requests[0]).toMatchObject({ organization_id: ORG_A, requested_by: MEMBER_A, provider_key: 'crm:hubspot' });
     expect(mockNotifications.map((n) => n.userId).sort()).toEqual([ADMIN_A, ADMIN_A2].sort());
     expect(mockNotifications.map((n) => n.userId)).not.toContain(ADMIN_B);
     expect(mockNotifications.map((n) => n.userId)).not.toContain(MEMBER_A);
@@ -243,7 +243,7 @@ describe('request from admins', () => {
 
   it('control: a user who is not a member of the company cannot request (guard 403)', async () => {
     mockUser = ADMIN_B;
-    const r = await call(requestHandler, 'POST', { companyId: ORG_A }, { providerKey: 'social:linkedin' });
+    const r = await call(requestHandler, 'POST', { companyId: ORG_A }, { providerKey: 'crm:hubspot' });
     expect(r.statusCode).toBe(403);
     expect(mockDb.tables.integration_agreement_requests).toHaveLength(0);
     expect(mockNotifications).toHaveLength(0);
@@ -251,7 +251,7 @@ describe('request from admins', () => {
 
   it('an admin acceptance resolves the pending request (built-in post-commit hook)', async () => {
     mockUser = MEMBER_A;
-    await call(requestHandler, 'POST', { companyId: ORG_A }, { providerKey: 'social:linkedin' });
+    await call(requestHandler, 'POST', { companyId: ORG_A }, { providerKey: 'crm:hubspot' });
     const a = await acceptAs(ADMIN_A, ORG_A);
     expect(mockDb.tables.integration_agreement_requests[0]).toMatchObject({ status: 'accepted', resolved_by: ADMIN_A, consent_record_id: a.body!.consentRecordId });
   });
@@ -303,7 +303,7 @@ describe('history', () => {
     expect(byId[first]).toMatchObject({ status: 'withdrawn', withdrawn: true });
     expect(byId[second]).toMatchObject({ status: 'current' });
 
-    mockCat = buildCat(linkedin('v2', 'A materially different synthetic text.'));
+    mockCat = buildCat(hubspot('v2', 'A materially different synthetic text.'));
     h = await call(historyHandler, 'GET', { companyId: ORG_A });
     byId = Object.fromEntries((h.body!.entries as Array<Record<string, unknown>>).map((e) => [e.consentRecordId, e]));
     expect(byId[second]).toMatchObject({ status: 'superseded', decisionState: 'superseded', version: 'v1' });
@@ -332,7 +332,7 @@ describe('history', () => {
     expect(raw).not.toContain('Ada Admin');
     expect(raw).not.toContain('Synthetic Co Ltd');
     expect(raw).not.toContain(ADMIN_A);
-    expect(raw).not.toContain('Synthetic LinkedIn test text.');
+    expect(raw).not.toContain('Synthetic HubSpot test text.');
   });
 
   it('tenant isolation: company B sees none of A\'s history and cannot read A\'s history', async () => {
@@ -367,7 +367,7 @@ describe('document', () => {
     const r = await call(documentHandler, 'GET', { companyId: ORG_A, documentId: docId });
     expect(r.statusCode).toBe(200);
     const d = r.body!.document as Record<string, unknown>;
-    expect(d.acceptedText).toContain('Synthetic LinkedIn test text.');
+    expect(d.acceptedText).toContain('Synthetic HubSpot test text.');
     expect(d.fingerprintVerified).toBe(true);
     expect(r.body!.pdf).toBeNull();
     expect(mockSigner).not.toHaveBeenCalled();
@@ -407,7 +407,7 @@ describe('document', () => {
     mockUser = MEMBER_A;
     const r = await call(documentHandler, 'GET', { companyId: ORG_A, documentId: docA });
     expect(r.statusCode).toBe(403);
-    expect(JSON.stringify(r.body)).not.toContain('Synthetic LinkedIn test text.');
+    expect(JSON.stringify(r.body)).not.toContain('Synthetic HubSpot test text.');
   });
 });
 
@@ -418,7 +418,7 @@ describe('agreements (catalogue view)', () => {
     const r = await call(agreementsHandler, 'GET', { companyId: ORG_A });
     expect(r.statusCode).toBe(200);
     const providers = r.body!.providers as Array<Record<string, any>>;
-    expect(providers.find((p) => p.key === 'social:linkedin')!.decision).toMatchObject({ allowed: true, state: 'current' });
+    expect(providers.find((p) => p.key === 'crm:hubspot')!.decision).toMatchObject({ allowed: true, state: 'current' });
     // control: a provider with no agreement text fails closed
     expect(providers.find((p) => p.key === 'social:x')!.decision).toMatchObject({ allowed: false, state: 'agreement_unavailable' });
     expect(r.body!.onboardingPlatforms).toMatchObject({ selection: null, status: 'configuration_pending' });
@@ -430,16 +430,16 @@ describe('agreements (catalogue view)', () => {
   });
 
   it('a DRAFT agreement is listed without its text or hash; CONTROL: the approved one shows its text', async () => {
-    const hubspotDraft = { agreementId: 'provider-crm-hubspot', kind: 'provider', providerKey: 'crm:hubspot', version: 'd0', status: 'draft',
-      publishedAt: '2027-03-01T00:00:00.000Z', material: true, title: 'HubSpot draft', sections: [{ heading: 'D', body: 'Draft wording.' }], scopes: [] };
-    mockCat = loadAgreementCatalogue(catalogueJson as never, [general, linkedin(), hubspotDraft] as never);
+    const wordpressDraft = { agreementId: 'provider-cms-wordpress', kind: 'provider', providerKey: 'cms:wordpress', version: 'd0', status: 'draft',
+      publishedAt: '2027-03-01T00:00:00.000Z', material: true, title: 'WordPress draft', sections: [{ heading: 'D', body: 'Draft wording.' }], scopes: [] };
+    mockCat = loadAgreementCatalogue(catalogueJson as never, [general, hubspot(), wordpressDraft] as never);
     mockUser = ADMIN_A;
     const r = await call(agreementsHandler, 'GET', { companyId: ORG_A });
     const providers = r.body!.providers as Array<Record<string, any>>;
-    const ok = providers.find((p) => p.key === 'social:linkedin')!.agreement;
+    const ok = providers.find((p) => p.key === 'crm:hubspot')!.agreement;
     expect(ok.status).toBe('approved');
-    expect(ok.text).toContain('Synthetic LinkedIn test text.');
-    const draft = providers.find((p) => p.key === 'crm:hubspot')!.agreement;
+    expect(ok.text).toContain('Synthetic HubSpot test text.');
+    const draft = providers.find((p) => p.key === 'cms:wordpress')!.agreement;
     expect(draft.status).toBe('draft');
     expect(draft.text).toBeNull();
     expect(draft.textSha256).toBeNull();
@@ -451,6 +451,6 @@ describe('agreements (catalogue view)', () => {
     mockUser = ADMIN_B;
     const r = await call(agreementsHandler, 'GET', { companyId: ORG_B });
     const providers = r.body!.providers as Array<Record<string, any>>;
-    expect(providers.find((p) => p.key === 'social:linkedin')!.decision).toMatchObject({ allowed: false, state: 'required' });
+    expect(providers.find((p) => p.key === 'crm:hubspot')!.decision).toMatchObject({ allowed: false, state: 'required' });
   });
 });

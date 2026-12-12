@@ -28,9 +28,6 @@ const q = (companyId: string, extra: Record<string, string> = {}) =>
 
 export interface SalesNavSetup {
   transport: string;
-  ack: { version: string; textSha256: string; text: string; status: string };
-  /** null = the acknowledgement ledger could not be read (never "not accepted"). */
-  acked: boolean | null;
   gate: { allowed: boolean; reason: string };
   /** null = the binding could not be read (never "not connected"). */
   bound: boolean | null;
@@ -78,7 +75,8 @@ export interface SalesNavEngineReadiness { status: 'unavailable' | 'decided_at_s
 export interface SalesNavReadiness {
   providerAuthorisation: { extension: boolean; playwright: boolean };
   customerAgreement: {
-    notice: { wordingStatus: string; accepted: boolean | null };
+    /** P2: the SN agreement acceptance as the gate decided it ('not_evaluated' = the gate closed before that step). */
+    acceptance: 'accepted' | 'not_accepted' | 'unreadable' | 'unavailable' | 'not_evaluated';
     providerAgreement: 'approved' | 'draft' | 'unavailable';
   };
   engines: { chrome: SalesNavEngineReadiness; playwright: SalesNavEngineReadiness };
@@ -101,18 +99,6 @@ export async function getSalesNavSetup(companyId: string, transport = 'extension
   return res.json();
 }
 
-/**
- * The acknowledgement is still RECORDED per transport (restrictionAck / 073). The page records it for the extension -
- * a fixed value, never a customer choice. (When Omnivyra's managed browser becomes eligible its gate needs an 'rpa'
- * acknowledgement too - see docs/automation-control-plane/RUNTIME-CONTROL-TOWER-BOUNDARY.md, open item.)
- */
-export async function acceptSalesNavRestriction(companyId: string, shown: { version: string; textSha256: string }): Promise<void> {
-  const res = await apiFetch(`/api/salesnav/ack${q(companyId)}`, {
-    method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ transport: 'extension', shownVersion: shown.version, shownTextSha256: shown.textSha256 }),
-  });
-  if (!res.ok) throw await readError(res);
-}
 
 /** What the Runtime Control Tower tells the customer (backend/services/automationControlPlane/customerExecutionStatus.ts). */
 export interface SalesNavExecution {

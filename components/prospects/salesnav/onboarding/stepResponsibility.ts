@@ -34,6 +34,7 @@ function partyOf(step: OnboardingStep): ResponsibleParty {
   // the provider step is the legal/provider stop whatever actor the builder names (it names Omnivyra's owner/counsel)
   if (step.id === 'provider_authorisation' && step.status !== 'unknown' && step.status !== 'checking') return 'provider_legal';
   if (step.actor === 'omnivyra_admin') return 'omnivyra';
+  if (step.actor === 'company_admin') return 'company_admin';
   const kind = step.action?.kind;
   if (kind === 'request_admin_acceptance' || (step.id === 'agreement_accepted' && kind === 'review_agreement')) return 'company_admin';
   if (step.id === 'membership' && step.status === 'action_needed') return 'company_admin';

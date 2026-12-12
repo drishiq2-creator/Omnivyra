@@ -97,17 +97,17 @@ export function agreementGateMessage(agreement: string | null | undefined): stri
   }
 }
 
-/** G 1-1: the provider route gate's company-level causes (tenant flags, then the LinkedIn notice), keyed on signals.integration. */
+/** G 1-1: the provider route gate's company-level causes (tenant flags, then the Sales Navigator agreement), keyed on signals.integration. */
 export function integrationGateMessage(integration: string | null | undefined): string | null {
   switch (integration) {
     case 'not_enabled':
       return 'Stopped: Sales Navigator extraction is not switched on for your company, so nothing more is read. '
         + 'Who acts: Omnivyra (it is switched on per company).';
     case 'notice_not_final':
-      return "Stopped: the LinkedIn notice is still awaiting Omnivyra's legal approval, so nothing more is read. Who acts: Omnivyra.";
+      return "Stopped: the Sales Navigator agreement is still awaiting Omnivyra's legal approval, so nothing more is read. Who acts: Omnivyra.";
     case 'notice_not_accepted':
-      return 'Stopped: the LinkedIn notice has not been accepted at its current version, so nothing more is read. '
-        + 'Read and accept the LinkedIn notice on this page, then start again.';
+      return 'Stopped: your company has not accepted the Sales Navigator agreement at its current version, so nothing more is read. '
+        + 'A Company Admin accepts it in Sales Navigator settings, then start again.';
     default: return null;
   }
 }

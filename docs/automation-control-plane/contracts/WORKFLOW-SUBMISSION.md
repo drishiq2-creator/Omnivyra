@@ -339,8 +339,10 @@ export async function evaluateExecutionGovernance(
 ```
 
 It is today's `engineGate` (`salesNavEngineSelection.ts:170-182`): the route gate, then TPIG when that is open. The
-change is that **unreadable is separated from closed**: `gate_unreadable`, `flag_unreadable:*`, `ack_unreadable` and
-`tpig_agreement:unreadable` give `unreadable`. A failed read is never treated as a decision.
+change is that **unreadable is separated from closed**: `gate_unreadable`, `flag_unreadable:*` and
+`tpig_agreement:unreadable` give `unreadable`. A failed read is never treated as a decision. (SN switch-on P2,
+2026-12-11: the route gate's acknowledgement reasons `ack_*` are retired; its steps 3-4 are the SN agreement, whose
+read failure is `tpig_agreement:unreadable`.)
 
 | Execution point | File:line (B owns these lines) | Closed | Unreadable |
 |---|---|---|---|

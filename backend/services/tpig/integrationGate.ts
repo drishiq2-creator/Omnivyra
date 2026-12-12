@@ -8,12 +8,15 @@
  *     503 INTEGRATION_AGREEMENT_UNREADABLE);
  *   - a worker gets a recorded skip reason instead of a throw (USE of an account stops; nothing is deleted).
  *
- * Mode 'off' (the default: TPIG_ENFORCEMENT_MODE unset or anything other than exactly 'enforce' / 'observe') makes
- * assertIntegrationAgreement return before any catalogue or ledger read, so every wrapped entry point behaves exactly
- * as before. Removing access (disconnect, revoke, delete) and token refresh are deliberately never routed through here.
+ * Mode 'off' (the default: TPIG_ENFORCEMENT_MODE unset or anything other than exactly 'enforce' / 'observe'; and, since
+ * P1a, ANY category not listed in TPIG_ENFORCED_CATEGORIES) makes assertIntegrationAgreement return before any ledger
+ * read, so every wrapped entry point behaves exactly as before. (The category comes from the catalogue alone; a
+ * request that cannot be placed in a known category takes the GLOBAL mode - G F1, fail closed.) Removing access
+ * (disconnect, revoke, delete) and token refresh are deliberately never routed through here.
  */
 import {
-  assertIntegrationAgreement, type DecideRequest, TpigAgreementRequired, TpigAgreementUnreadable, tpigEnforcementMode, tpigErrorResponse,
+  assertIntegrationAgreement, type DecideRequest, TpigAgreementRequired, TpigAgreementUnreadable, tpigErrorResponse,
+  tpigModeForRequest,
 } from './governanceService';
 
 /**
@@ -93,7 +96,12 @@ export async function integrationUseDecisionFor(input: {
   entryPoint?: string;
   resolveOrganizationId: () => Promise<string | null | undefined>;
 }): Promise<IntegrationUse> {
-  if (tpigEnforcementMode() === 'off') return { use: true };
+  // P1a: the mode of THIS request's category - 'off' (mode unset, no categories, or an unlisted category) resolves no
+  // company and reads nothing; the catalogue is consulted only when the env could enforce at all.
+  if (tpigModeForRequest({
+    ...(input.providerKey ? { providerKey: input.providerKey } : {}),
+    ...(input.entryPoint ? { entryPoint: input.entryPoint } : {}),
+  }) === 'off') return { use: true };
   let organizationId: string | null = null;
   try {
     organizationId = (await input.resolveOrganizationId()) ?? null;
@@ -129,17 +137,32 @@ export async function redirectIfNoIntegrationAgreement(
     await assertIntegrationAgreements(reqs);
     return false;
   } catch (e) {
-    const answer = tpigErrorResponse(e);
-    if (!answer) throw e;
-    const code = String(answer.body.error);
-    const provider = String(answer.body.provider ?? '');
-    const message = code === 'INTEGRATION_AGREEMENT_UNREADABLE'
-      ? 'The integration agreement could not be verified - please try again'
-      : 'Your company must accept the integration agreement for this provider before connecting it';
-    const extra: Record<string, string> = {};
-    if (answer.body.state) extra.state = String(answer.body.state);
-    if (Array.isArray(answer.body.missingScopes)) extra.missing_scopes = (answer.body.missingScopes as string[]).join(' ');
-    res.redirect(toUrl({ error: message, code, provider, ...extra }));
+    if (!redirectTpigRefusal(res, toUrl, e)) throw e;
     return true;
   }
+}
+
+/**
+ * The callback redirect for a central-gate refusal `e` (the one answer redirectIfNoIntegrationAgreement gives): the
+ * human message, the machine code, the provider key (+ state / missing_scopes). Returns false, writing nothing, when
+ * `e` is not a TPIG refusal - the caller handles it as before. Also used where a persistence backstop throws the
+ * refusal after the callback gate passed (TH-01, Threads), so the user sees the same answer.
+ */
+export function redirectTpigRefusal(
+  res: RedirectResponse,
+  toUrl: (params: Record<string, string>) => string,
+  e: unknown,
+): boolean {
+  const answer = tpigErrorResponse(e);
+  if (!answer) return false;
+  const code = String(answer.body.error);
+  const provider = String(answer.body.provider ?? '');
+  const message = code === 'INTEGRATION_AGREEMENT_UNREADABLE'
+    ? 'The integration agreement could not be verified - please try again'
+    : 'Your company must accept the integration agreement for this provider before connecting it';
+  const extra: Record<string, string> = {};
+  if (answer.body.state) extra.state = String(answer.body.state);
+  if (Array.isArray(answer.body.missingScopes)) extra.missing_scopes = (answer.body.missingScopes as string[]).join(' ');
+  res.redirect(toUrl({ error: message, code, provider, ...extra }));
+  return true;
 }

@@ -52,6 +52,21 @@ jest.mock('../../db/writeOwner', () => {
     },
     ownedDbRpc: async (fn: string, args: Record<string, unknown>) => {
       // 074's consume AND the 20270315000020 lease functions: every salesnav_* function runs on the real schema
+      // ... and the real TPIG acceptance writer (P2: the gate reads the company's SN agreement acceptance)
+      // tpig_record_acceptance(p jsonb) RETURNS jsonb (20270316000100): PostgREST answers a scalar function with the VALUE
+      // itself, which recordTpigAcceptance reads as data.consent_record_id / document_id / replayed - never a rows array
+      if (fn === 'tpig_record_acceptance') {
+        const { db } = require('./setup');
+        await db.query('SAVEPOINT snE2E_rpc');
+        try {
+          const r = await db.query('SELECT public.tpig_record_acceptance($1::jsonb) AS v', [JSON.stringify(args.p)]);
+          await db.query('RELEASE SAVEPOINT snE2E_rpc');
+          return { data: r.rows[0]?.v ?? null, error: null, status: 200 };
+        } catch (e: any) {
+          await db.query('ROLLBACK TO SAVEPOINT snE2E_rpc');
+          return { data: null, error: { code: e?.code, message: e?.message }, status: 400 };
+        }
+      }
       if (/^salesnav_[a-z_]+$/.test(fn)) {
         const { db } = require('./setup');
         const keys = Object.keys(args);
@@ -76,6 +91,26 @@ jest.mock('../../services/telemetry/telemetryDispatcher', () => ({ trackEvent: j
 // notice in force is the repository's text and VERSION with its status switchable here (default 'final'); the control
 // below switches it back to the repository's 'placeholder' and proves the gate refuses notice_not_final.
 const mockNoticeStatus = { v: 'final' };
+// SN switch-on P2 (9ce16a541; this suite drifted - real-schema CI did not run on #531/#533/#534): the route gate's steps
+// 3-4 are the SN AGREEMENT - its catalogue STATUS (approved, not a placeholder) and the company's ACCEPTANCE - and the
+// retired restriction acknowledgement above is no longer read by the gate. The repository's SN agreement is a DRAFT
+// fixture (config/integration-agreements/agreements/provider-salesnav-linkedin_sales_navigator.json), so no real-schema
+// run can pass step 3 with it. TEST ONLY, exactly as the synthetic acceptance does: an APPROVED SN agreement version
+// registered in THIS process's catalogue (never the repository), its status switchable here (default 'approved'); the
+// control switches it back to 'draft' and proves notice_not_final, and an approved-but-NOT-accepted company is refused
+// at step 4 (tpig_agreement:required) - the acceptance is real (acceptIntegrationAgreement -> tpig_record_acceptance).
+const mockAgreementStatus = { v: 'approved' };
+jest.mock('../../services/tpig/agreementCatalogue', () => {
+  const actual = jest.requireActual('../../services/tpig/agreementCatalogue');
+  const catalogueJson = jest.requireActual('../../../config/integration-agreements/catalogue.json');
+  const general = { agreementId: 'tpig-general', kind: 'general', providerKey: null, version: 'g-e2e-1', status: 'approved',
+    publishedAt: '2026-12-01T00:00:00.000Z', material: true, title: 'General (TEST ONLY)', sections: [{ heading: 'S', body: 'Synthetic.' }], scopes: [] };
+  const sn = () => ({ agreementId: 'provider-salesnav-linkedin_sales_navigator', kind: 'provider', providerKey: 'salesnav:linkedin_sales_navigator',
+    version: 'sn-e2e-1', status: mockAgreementStatus.v, publishedAt: '2026-12-01T00:00:00.000Z', material: true,
+    title: 'Sales Navigator agreement (TEST ONLY, real-schema e2e)',
+    sections: [{ heading: 'Synthetic section', body: 'Synthetic real-schema e2e terms. Not agreement wording.' }], scopes: ['page_transfer'] });
+  return { ...actual, getAgreementCatalogue: () => actual.loadAgreementCatalogue(catalogueJson, [general, sn()]) };
+});
 jest.mock('../../services/salesNav/restrictionAck', () => {
   const actual = jest.requireActual('../../services/salesNav/restrictionAck');
   const notice = { ...actual.SALESNAV_RESTRICTION_ACK };
@@ -106,6 +141,8 @@ const { ingestLeadBatch } = require('../../services/leadIngestion/orchestrator')
 const { toBatchRecord, registerSalesNavLeadSource } = require('../../services/salesNav/ingestAdapter');
 const { salesNavRouteGate } = require('../../services/salesNav/gate');
 const { recordSalesNavAck, SALESNAV_RESTRICTION_ACK } = require('../../services/salesNav/restrictionAck');
+const { acceptIntegrationAgreement } = require('../../services/tpig/acceptanceService');
+const { getAgreementCatalogue, resolveAgreement } = require('../../services/tpig/agreementCatalogue');
 const { SALESNAV_EXTRACTION_FLAG, salesNavTransportFlag } = require('../../services/salesNav/gate');
 /* eslint-enable @typescript-eslint/no-var-requires */
 
@@ -145,7 +182,19 @@ beforeAll(() => {
   // ingestLeadBatch directly, so the suite registers it itself instead of inheriting it from another test's submitPage
   registerSalesNavLeadSource();
 });
-beforeEach(() => { mockNoticeStatus.v = 'final'; });
+beforeEach(() => { mockNoticeStatus.v = 'final'; mockAgreementStatus.v = 'approved'; });
+
+/** P2: the company's Company Admin accepts the TEST-ONLY SN agreement - the accept route's service, the REAL ledger write. */
+async function acceptSalesNavAgreement() {
+  const catalogue = getAgreementCatalogue();
+  const a = resolveAgreement(catalogue, 'provider-salesnav-linkedin_sales_navigator');
+  const r = await acceptIntegrationAgreement({
+    organizationId: ORG, userId: USER, kind: 'provider', providerKey: 'salesnav:linkedin_sales_navigator',
+    shownVersion: a.version, shownTextSha256: a.textSha256, legalCompanyName: 'SalesNav E2E Ltd', authorityConfirmed: true,
+    acceptedByName: 'SalesNav E2E Admin', timezone: 'Europe/London', requestedScopes: ['page_transfer'], idempotencyKey: 'sn-e2e-accept-0001',
+  }, { catalogue, afterCommit: [] });
+  if (!r || typeof r.consentRecordId !== 'string') throw new Error(`fixture: the SN agreement acceptance did not record: ${JSON.stringify(r)}`);
+}
 afterAll(() => {
   for (const [k, v] of Object.entries(saved)) { if (v === undefined) delete process.env[k]; else process.env[k] = v; }
 });
@@ -164,7 +213,11 @@ async function enableEverything() {
   await configureSalesNavCompany(ORG);
   await recordSalesNavAck(ctx, {
     transport: 'extension', shownVersion: SALESNAV_RESTRICTION_ACK.version, shownTextSha256: SALESNAV_RESTRICTION_ACK.textSha256,
-  }, { notice: SALESNAV_RESTRICTION_ACK });   // SN B1: the notice in force here (TEST ONLY, status switchable, default 'final')
+  }, { notice: SALESNAV_RESTRICTION_ACK });   // SN B1 (retired by P2: written, no longer read by the gate)
+  // P2: the gate's steps 3-4 - the company accepts the TEST-ONLY approved SN agreement (the opt-in its routes need)
+  const tpigEnv = process.env.TPIG_ACCEPTANCE_ENABLED;
+  process.env.TPIG_ACCEPTANCE_ENABLED = 'true';   // THIS PROCESS ONLY, around the accept call
+  try { await acceptSalesNavAgreement(); } finally { if (tpigEnv === undefined) delete process.env.TPIG_ACCEPTANCE_ENABLED; else process.env.TPIG_ACCEPTANCE_ENABLED = tpigEnv; }
 }
 
 describe('Sales Navigator, one page end to end on the real schema', () => {
@@ -280,6 +333,22 @@ describe('Sales Navigator, one page end to end on the real schema', () => {
     expect(d).toEqual({ kind: 'stop', status: 'refused', code: 'gate_closed' });
     expect((await q(`SELECT count(*)::int n FROM public.salesnav_daily_quota WHERE member_id = $1`, [MEMBER])).rows[0].n).toBe(0);
   }));
+  it('CONTROL (P2 step 4): an APPROVED SN agreement the company has NOT accepted -> refused tpig_agreement:required; nothing consumed', () => inRollback(async () => {
+    await q(`INSERT INTO public.companies (id, name) VALUES ($1, 'SalesNav E2E') ON CONFLICT (id) DO NOTHING`, [ORG]);
+    await q(`INSERT INTO public.users (id, email) VALUES ($1, 'salesnav-e2e@example.test') ON CONFLICT (id) DO NOTHING`, [USER]);
+    for (const flagKey of [LEAD_INGESTION_FLAG_KEY, SALESNAV_EXTRACTION_FLAG, salesNavTransportFlag('extension')]) {
+      await upsertFeatureFlag({ organizationId: ORG, flagKey, enabled: true, rationale: 'salesnav e2e throwaway DB', createdBy: null });
+    }
+    // everything EXCEPT the acceptance
+    expect(await salesNavRouteGate(ctx, 'extension')).toEqual({ allowed: false, reason: 'tpig_agreement:required' });
+    // CONTROL: once the Company Admin accepts, the same gate clears
+    await q(`INSERT INTO public.user_company_roles (user_id, company_id, role, status) VALUES ($1, $2, 'COMPANY_ADMIN', 'active')`, [USER, ORG]);
+    const tpigEnv = process.env.TPIG_ACCEPTANCE_ENABLED;
+    process.env.TPIG_ACCEPTANCE_ENABLED = 'true';
+    try { await acceptSalesNavAgreement(); } finally { if (tpigEnv === undefined) delete process.env.TPIG_ACCEPTANCE_ENABLED; else process.env.TPIG_ACCEPTANCE_ENABLED = tpigEnv; }
+    expect(await salesNavRouteGate(ctx, 'extension')).toEqual({ allowed: true, reason: 'cleared' });
+  }));
+
   it('CONTROL (unconfigured): the placeholder notice -> notice_not_final; no seat evidence -> the account gate; no entitlement -> allowance_company_not_entitled - nothing consumed', () => inRollback(async () => {
     await enableEverything();
     await bindSalesNavMember(ctx, 'extension', URN);
@@ -289,11 +358,11 @@ describe('Sales Navigator, one page end to end on the real schema', () => {
       await claimRunLease(ctx, runId, { engine: 'extension', owner: EXT_OWNER });
       return decideNextPage(ctx, runId, { route: 'extension', attestedMemberId: URN, lease: { owner: EXT_OWNER, generation: 1 } });
     };
-    // 1. the repository's notice (a placeholder) - acknowledged at its version - is refused by the REAL gate
-    mockNoticeStatus.v = 'placeholder';
+    // 1. P2: the SN agreement as the REPOSITORY has it (a DRAFT) is refused by the REAL gate at step 3, accepted or not
+    mockAgreementStatus.v = 'draft';
     expect(await salesNavRouteGate(ctx, 'extension')).toEqual({ allowed: false, reason: 'notice_not_final' });
     expect(await next()).toEqual({ kind: 'stop', status: 'refused', code: 'gate_closed' });
-    mockNoticeStatus.v = 'final';
+    mockAgreementStatus.v = 'approved';
     expect(await salesNavRouteGate(ctx, 'extension')).toEqual({ allowed: true, reason: 'cleared' });
     // 2. final notice, no Super Admin seat evidence: the account gate (execution governance) refuses - the exact reason
     // eslint-disable-next-line @typescript-eslint/no-var-requires

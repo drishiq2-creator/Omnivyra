@@ -37,7 +37,7 @@ export const LEGAL_TEST_ENV: Readonly<Record<string, string>> = Object.freeze({
   SALESNAV_EXTENSION_LEGAL_CLEARED: 'true',
   SALESNAV_RPA_LEGAL_CLEARED: 'true',
 });
-export const TPIG_TEST_ENV: Readonly<Record<string, string>> = Object.freeze({ TPIG_ENFORCEMENT_MODE: 'enforce' });
+export const TPIG_TEST_ENV: Readonly<Record<string, string>> = Object.freeze({ TPIG_ENFORCEMENT_MODE: 'enforce', TPIG_ENFORCED_CATEGORIES: 'salesnav' });
 
 // -- the database ---------------------------------------------------------------------------------------------------
 export const PG_URL = process.env.SN_ACCEPT_PG_URL ?? '';
@@ -426,6 +426,10 @@ export function buildWorld(client: PgClient, tpigDb: FakeTpigDb) {
   /** THE production port (seatEvidence.ts), over the throwaway database - not a test adapter. */
   const subscription = seatEvidenceSubscriptionPort(store);
   const flagsOn = (async () => ({ enabled: true })) as any;
+  // SN switch-on P2 (G C1, named): the gate's steps 3-4 are the SN agreement. Deliberately NOT an injected accepting
+  // ledger: the gate reads THIS process's catalogue (each suite mocks getAgreementCatalogue with its approved TEST-ONLY
+  // SN version) and the ledger the suite's REAL acceptance (POST /api/integration-governance/accept) wrote - so the
+  // acceptance stays end to end. The repository catalogue (a draft) is proven to refuse in the chrome suite's step 3.
   const gate = ((ctx: any, t: any) => salesNavRouteGate(ctx, t, { env: LEGAL_TEST_ENV, evaluate: flagsOn })) as typeof salesNavRouteGate;
   const legalCleared = ((t: any) => salesNavLegalCleared(t, LEGAL_TEST_ENV)) as typeof salesNavLegalCleared;
   const accountDeps: AccountGateDeps = {
@@ -485,14 +489,4 @@ export function sampleOf(r: any, run: any) {
     external_id: r.recordId, external_key: p.externalKeys ?? null, source: r.normalized.source, source_type: snSourceType(run.url_kind),
     run_id: r.ingestionRunId, capture_transport: r.raw.capture_transport, observed_at: r.normalized.observedAt,
   };
-}
-
-/** The consent-ledger WRITE behind the REAL recordSalesNavAck (version + text-hash check), into the FakeTpigDb rows. */
-export function ackLedgerDouble(tpigDb: FakeTpigDb) {
-  return (async (c: any) => {
-    tpigDb.tables.consent_records.push({ id: `ack-${tpigDb.tables.consent_records.length + 1}`, organization_id: c.organizationId, platform: c.platform,
-      capability: c.capability, consent_version: c.consentVersion, granted_by: c.grantedBy, granted_at: c.grantedAt, revoked_at: null, revoked_by: null,
-      scope_snapshot: c.scopeSnapshot, metadata: c.metadata });
-    return { id: 'ack' };
-  }) as any;
 }

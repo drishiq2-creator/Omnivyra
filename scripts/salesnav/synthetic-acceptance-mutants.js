@@ -23,6 +23,7 @@ const PSQL = process.env.SN_ACCEPT_PSQL || 'psql';
 const SUITE = 'backend/tests/acceptance/salesNavSyntheticAcceptance.chrome.test.ts';
 if (!BASE || !/^postgresql:\/\/[^@]+@127\.0\.0\.1:\d+$/.test(BASE)) { console.error('SN_ACCEPT_PG_BASE_URL must be a loopback base URL'); process.exit(2); }
 
+const GATE = 'backend/services/salesNav/gate.ts';
 const LOOP = 'backend/services/salesNav/loop.ts';
 const ADAPTER = 'backend/services/salesNav/ingestAdapter.ts';
 const SCREEN = 'backend/services/prospectImportReview/screen.ts';
@@ -70,6 +71,15 @@ const MUTANTS = [
     edits: [
       { file: LOOP, from: '? await reserveSalesNavQuota(ctx, { linkedinMemberId: run.member_id, transport: run.transport, requested: Math.max(1, ask.requested), reservationKey }, store)',
         to: '? ({ granted: Math.max(1, ask.requested), remaining: 999 } as Awaited<ReturnType<typeof reserveSalesNavQuota>>)' },
+    ],
+  },
+  {
+    // G C-2 (P2c3): the route gate stops READING the agreement decision - it answers a current, recorded acceptance
+    // whatever the ledger says. Must be KILLED at "server gate BEFORE acceptance" (chrome test 1a), its own check.
+    id: 'M6', claim: 'SN agreement gate bypassed: step 4 never asks decide (every company reads as accepted)',
+    edits: [
+      { file: GATE, from: '    d = await (deps.decide ?? decideIntegrationAgreement)(',
+        to: "    d = await (async (..._ignored: unknown[]) => ({ allowed: true, state: 'current', providerKey: SALESNAV_TPIG_PROVIDER_KEY, consentRecordId: 'mutant-no-decide' }) as unknown as TpigDecision)(" },
     ],
   },
 ];

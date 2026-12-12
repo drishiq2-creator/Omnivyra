@@ -10,11 +10,22 @@
  * attestation Node still honours; the §7 displays name it). The ONLY exceptions are fixture.knownSqlLooser, the
  * pre-existing 060 gap (G-SEATS060 F-3: the database cannot see the catalogue's current version / text), pinned by name
  * so any NEW looser case turns this suite red; the Node run gate and the §7 displays refuse / show 0 for them.
+ *
+ * KNOWN, DOCUMENTED (G F5 on §3, 2026-12-12 - documentation only, no migration change): the attestation WORDING
+ * currency is Node-only too. 060's SQL (20270316000060 salesnav_allowance_limits v_sum, :245, and the per-account
+ * status) never reads consent_text_version, so a seat attested under wording that has since changed (agreement still
+ * current) is still COUNTED by the database. Node refuses it: the seat-evidence adapter answers 'unverified' /
+ * 'attestation_wording_changed' (seatEvidence.ts), so the run gate closes the run before any reservation
+ * (loop.ts:191-203, evaluateExecutionGovernance) and every §7 display shows 0 + that word (allowanceDisplay.ts; the
+ * Company Admin eligible-allocation total excludes it, allocationRoutes.ts). It is NOT a case of this fixture: the
+ * fixture holds the wording constant (see wordingCat), so knownSqlLooser stays exactly F-3. The database-side
+ * consequence is display-only (the company sum may include a seat no run can use).
  */
 import fixture from '../fixtures/tpigCurrencyParity.json';
 import { decideFromRows } from '../../services/tpig/governanceService';
 import { type TpigLedgerRow } from '../../services/tpig/integrationAgreementLedger';
 import { seatEvidenceSubscriptionPort } from '../../services/salesNav/seatEvidence';
+import { snAttestationCatalogue, snAttestationWording } from '../helpers/snAttestationCatalogue';
 import { withAccountEligibility } from '../../services/salesNav/accountEligibilityGate';
 import { evaluateExecutionGovernance } from '../../services/automationControlPlane/executionGovernance';
 
@@ -42,10 +53,14 @@ const agreementOf = (c: Case) => ({
 const decideFor = (c: Case) => async () => decideFromRows({ agreement: agreementOf(c), providerKey: 'salesnav:linkedin_sales_navigator', rows: rowsOf(c), now: NOW });
 const readFor = (c: Case) => async () => (c.stamped
   ? { state: 'verified', mechanism: 'company_admin_seat_attestation', verifiedAt: '2027-03-03T00:00:00Z', expiresAt: '2028-03-03T00:00:00Z',
-      evidenceRef: 'ATT-PARITY-1', tpigConsentRecordId: idOf(c.stamped), agreementVersion: versionOfRow(c, c.stamped) }
+      evidenceRef: 'ATT-PARITY-1', tpigConsentRecordId: idOf(c.stamped), agreementVersion: versionOfRow(c, c.stamped),
+      // SN §3: the attestation WORDING it was made under (held constant across the fixture - see wordingCat)
+      consentTextVersion: snAttestationWording(versionOfRow(c, c.stamped)).version }
   : { state: 'unverified', mechanism: null, verifiedAt: null, expiresAt: null, evidenceRef: null }) as never;
+/** SN §3: the CURRENT attestation wording at the case's catalogue version (the wording text never changes in this fixture). */
+const wordingCat = (c: Case) => snAttestationCatalogue((c as { catalogueVersion?: string }).catalogueVersion ?? (fixture as { version: string }).version);
 const nodeCounts = async (c: Case) => {
-  const a = await seatEvidenceSubscriptionPort({}, readFor(c), decideFor(c) as never).readMemberSubscriptionEligibility(fixture.organizationId, fixture.memberId);
+  const a = await seatEvidenceSubscriptionPort({}, readFor(c), decideFor(c) as never, wordingCat(c)).readMemberSubscriptionEligibility(fixture.organizationId, fixture.memberId);
   return a.state === 'verified';
 };
 
@@ -105,7 +120,7 @@ describe.each([
   const ff = CASES.find((c) => c.name === caseName)!;
   const govFor = (c: Case) => withAccountEligibility(async () => ({ allowed: true, reason: 'tpig:current' }), {
     membership: async () => 'active', binding: { memberFor: async () => fixture.memberId } as never,
-    subscription: seatEvidenceSubscriptionPort({}, readFor(c), decideFor(c) as never), now: () => NOW,
+    subscription: seatEvidenceSubscriptionPort({}, readFor(c), decideFor(c) as never, wordingCat(c)), now: () => NOW,
   });
   const ctx = { organizationId: fixture.organizationId, initiatedBy: USER, runMemberId: fixture.memberId } as never;
   it('scenario exists: the stamped acceptance A is live; a newer acceptance B is the current one', () => {

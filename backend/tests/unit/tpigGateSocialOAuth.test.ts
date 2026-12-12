@@ -65,6 +65,7 @@ jest.mock('../../services/tpig/agreementCatalogue', () => {
 /* eslint-disable @typescript-eslint/no-var-requires */
 const ledger = require('../../services/tpig/integrationAgreementLedger');
 const catalogue = require('../../services/tpig/agreementCatalogue');
+const { agreementKeyFor, resolveProvider } = catalogue;
 const gov = require('../../services/tpig/governanceService');
 const { getOAuthCredentialsForPlatform } = require('../../auth/oauthCredentialResolver');
 const { decodeOAuthState } = require('../../auth/oauthState');
@@ -211,13 +212,32 @@ describe.each(CASES)('$name', (c) => {
   });
 
   if (c.providers.length > 1) {
-    it('enforce, only the first provider accepted: refused naming the second (every provider is required)', async () => {
-      setTpigMode('enforce');
-      ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, [c.providers[0]]));
-      const res = await run(c);
-      expectRefused(c, res, 'INTEGRATION_AGREEMENT_REQUIRED', c.providers[1]);
-      expectNothingDone(res);
-    });
+    // P1b (CT decision A): providers decided under the SAME agreement key (the social umbrella: community:linkedin +
+    // social:linkedin) are covered by ONE acceptance; providers under DIFFERENT keys each stay required.
+    const keyOf = (k: string) => agreementKeyFor(CAT, resolveProvider(CAT, k)!);
+    if (keyOf(c.providers[0]) === keyOf(c.providers[1])) {
+      it('enforce, the shared umbrella accepted once (via the first provider): proceeds for both (P1b, one acceptance)', async () => {
+        setTpigMode('enforce');
+        ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, [c.providers[0]]));
+        const res = await run(c);
+        expectProceeded(c, res);
+      });
+      it('enforce, nothing accepted: refused (control - the umbrella is still required)', async () => {
+        setTpigMode('enforce');
+        ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, ['crm:hubspot']));
+        const res = await run(c);
+        expectRefused(c, res, 'INTEGRATION_AGREEMENT_REQUIRED', c.providers[0]);
+        expectNothingDone(res);
+      });
+    } else {
+      it('enforce, only the first provider accepted: refused naming the second (every provider is required)', async () => {
+        setTpigMode('enforce');
+        ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, [c.providers[0]]));
+        const res = await run(c);
+        expectRefused(c, res, 'INTEGRATION_AGREEMENT_REQUIRED', c.providers[1]);
+        expectNothingDone(res);
+      });
+    }
   }
 
   it('enforce, ledger unreadable: 503 INTEGRATION_AGREEMENT_UNREADABLE (never "not accepted")', async () => {
@@ -226,6 +246,38 @@ describe.each(CASES)('$name', (c) => {
     const res = await run(c);
     expectRefused(c, res, 'INTEGRATION_AGREEMENT_UNREADABLE');
     expectNothingDone(res);
+  });
+});
+
+// G S2 on P1b: the multi-provider branches above must never run zero cases silently. Today every two-provider route
+// pairs providers under the SAME umbrella (social + community / Instagram + Threads), so the "every provider
+// required" branch is exercised by a SYNTHETIC cross-key request through the same adapter the routes use.
+describe('multi-provider coverage (G S2): branch counts are pinned; the cross-key rule is exercised', () => {
+  const keyOf = (k: string) => agreementKeyFor(CAT, resolveProvider(CAT, k)!);
+  const multi = CASES.filter((c) => c.providers.length > 1);
+  it('13 two-provider routes share the social umbrella; 0 pair different agreement keys (update this pin when a route changes)', () => {
+    expect(multi.filter((c) => keyOf(c.providers[0]) === keyOf(c.providers[1])).length).toBe(13);
+    expect(multi.filter((c) => keyOf(c.providers[0]) !== keyOf(c.providers[1])).length).toBe(0);
+  });
+  it('SYNTHETIC [social:x, crm:hubspot]: social accepted, crm not -> refused naming crm:hubspot (every key is required)', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { assertIntegrationAgreements } = require('../../services/tpig/integrationGate');
+    setTpigMode('enforce');
+    ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, ['social:x']));
+    const e = await assertIntegrationAgreements([
+      { organizationId: ORG, providerKey: 'social:x' }, { organizationId: ORG, providerKey: 'crm:hubspot' },
+    ]).catch((x: unknown) => x);
+    expect(e).toBeInstanceOf(gov.TpigAgreementRequired);
+    expect((e as { decision: { providerKey: string; state: string } }).decision).toMatchObject({ providerKey: 'crm:hubspot', state: 'required' });
+  });
+  it('CONTROL: both accepted -> passes', async () => {
+    // eslint-disable-next-line @typescript-eslint/no-var-requires
+    const { assertIntegrationAgreements } = require('../../services/tpig/integrationGate');
+    setTpigMode('enforce');
+    ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, ['social:x', 'crm:hubspot']));
+    await expect(assertIntegrationAgreements([
+      { organizationId: ORG, providerKey: 'social:x' }, { organizationId: ORG, providerKey: 'crm:hubspot' },
+    ])).resolves.toBeUndefined();
   });
 });
 
@@ -282,11 +334,20 @@ describe('persistence backstops (shared seams)', () => {
   });
 
   const sync = () => syncInstagramAndThreadsFromMeta({ userId: USER, companyId: ORG, accessToken: 't', expiresAt: '2030-01-01T00:00:00Z', permissions: [] });
-  it('syncInstagramAndThreadsFromMeta, enforce + Threads not accepted: refused before Meta is called', async () => {
+  // P1b NAMED SEMANTIC CHANGE (CT decision A, reverses D-5 for social): this used to accept social:instagram ONLY and
+  // expect Threads refused. Under the umbrella an Instagram acceptance IS the social acceptance, so Threads is covered.
+  // The refusal is now driven by having NO social acceptance (only a crm one: cross-category never opens social).
+  it('syncInstagramAndThreadsFromMeta, enforce + no social acceptance (crm only): refused before Meta is called', async () => {
+    setTpigMode('enforce');
+    ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, ['crm:hubspot']));
+    await expect(sync()).rejects.toMatchObject({ decision: expect.objectContaining({ state: 'required' }) });
+    expect(fetchMock).not.toHaveBeenCalled();
+  });
+  it('syncInstagramAndThreadsFromMeta, enforce + the umbrella accepted via Instagram: Threads is covered, Meta is called (P1b)', async () => {
     setTpigMode('enforce');
     ledger.readTpigRows.mockImplementation(ledgerAccepting(CAT, ['social:instagram']));
-    await expect(sync()).rejects.toMatchObject({ decision: expect.objectContaining({ providerKey: 'social:threads' }) });
-    expect(fetchMock).not.toHaveBeenCalled();
+    await expect(sync()).rejects.toThrow('provider contacted');
+    expect(fetchMock).toHaveBeenCalledTimes(1);
   });
   it('syncInstagramAndThreadsFromMeta, mode unset / enforce accepted: Meta is called (controls)', async () => {
     await expect(sync()).rejects.toThrow('provider contacted');

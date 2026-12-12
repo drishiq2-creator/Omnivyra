@@ -45,7 +45,7 @@ const json = (status: number, body: unknown) => ({ ok: status >= 200 && status <
 
 const STOP_READINESS = {
   providerAuthorisation: { extension: false, playwright: false },
-  customerAgreement: { notice: { wordingStatus: 'placeholder', accepted: false }, providerAgreement: 'draft' },
+  customerAgreement: { acceptance: 'not_evaluated', providerAgreement: 'draft' },
   engines: {
     chrome: { status: 'unavailable', reasons: ['legal_not_cleared', 'governance_off'] },
     playwright: { status: 'unavailable', reasons: ['legal_not_cleared', 'browser_login_disabled'] },
@@ -106,7 +106,17 @@ describe('sections, in the owner\'s order', () => {
     serve({ 'GET /api/salesnav/setup': json(200, stopSetup) });
     renderPage({ probe: async () => notSignedIn, isCompanyAdmin: false });
     await waitFor(() => expect(screen.getByTestId('salesnav-accounts-panel')).toBeInTheDocument());
-    expect(accountsProps[accountsProps.length - 1]).toEqual({ companyId: COMPANY, isCompanyAdmin: false, currentUserId: USER_B });
+    // walk gap 5 (CT 2026-12-12, NAMED prop change): canAttestSeats = a Company Admin of THIS company (the seat route's rule)
+    expect(accountsProps[accountsProps.length - 1]).toEqual({ companyId: COMPANY, isCompanyAdmin: false, canAttestSeats: false, currentUserId: USER_B });
+  });
+  it.each([
+    ['a platform Super Admin (revoke controls, no company role)', { isCompanyAdmin: true, canAcceptCompanyAgreements: false }, false],
+    ['the Company Admin of this company', { isCompanyAdmin: true, canAcceptCompanyAgreements: true }, true],
+  ])('walk gap 5: %s -> canAttestSeats %s (the panel matches the seat route)', async (_n, roles, expected) => {
+    serve({ 'GET /api/salesnav/setup': json(200, stopSetup) });
+    renderPage({ probe: async () => notSignedIn, ...roles });
+    await waitFor(() => expect(screen.getByTestId('salesnav-accounts-panel')).toBeInTheDocument());
+    expect(accountsProps[accountsProps.length - 1]).toEqual(expect.objectContaining({ isCompanyAdmin: true, canAttestSeats: expected }));
   });
 });
 
@@ -416,6 +426,6 @@ describe('Outstanding prerequisites: actionable first, ONE card for what waits o
     await waitFor(() => expect(stepStatus('subscription_eligibility')).toBe('not_yet_verifiable'));
     await waitFor(() => expect(screen.getByTestId('sn-outstanding-legal-group')).toBeInTheDocument());
     expect(screen.getByTestId('sn-outstanding-legal-group')).not.toContainElement(step('subscription_eligibility'));
-    expect(within(step('subscription_eligibility')).getByTestId('onboarding-step-subscription_eligibility-next')).toHaveTextContent(/Super Admin/);
+    expect(within(step('subscription_eligibility')).getByTestId('onboarding-step-subscription_eligibility-next')).toHaveTextContent(/Ask your Company Admin to attest/);   // walk gap 6 (NAMED): the Company Admin attests the seat
   });
 });

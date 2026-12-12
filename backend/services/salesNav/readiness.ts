@@ -14,9 +14,9 @@
 import { SALESNAV_PLAYWRIGHT_LOGIN_BLOCKED } from '../rpaWorker/rpaLoginBlock';
 import { getAgreementCatalogue, resolveAgreement, resolveProvider } from '../tpig/agreementCatalogue';
 // review M-4: the TPIG mode is used for the governance_off reason only; it is internal posture, never sent to tenants
-import { tpigEnforcementMode } from '../tpig/governanceService';
+import { tpigEnforcementModeFor } from '../tpig/governanceService';
 import { SALESNAV_TPIG_PROVIDER_KEY } from '../tpig/salesNavTpigCondition';
-import type { SalesNavGateDecision } from './contract';
+import { salesNavAgreementGateClass, type SalesNavGateDecision } from './contract';
 import { salesNavLegalCleared } from './gate';
 
 /** Closed set: the UI maps each to fixed words. */
@@ -40,8 +40,12 @@ export interface SalesNavReadiness {
   /** Has Omnivyra authorised Sales Navigator use per route (the legal switches)? */
   readonly providerAuthorisation: { readonly extension: boolean; readonly playwright: boolean };
   readonly customerAgreement: {
-    /** The LinkedIn notice's wording status ('placeholder' until counsel) and whether this company accepted it. */
-    readonly notice: { readonly wordingStatus: string; readonly accepted: boolean | null };
+    /**
+     * P2 (CT D1 + G C2): this company's acceptance of the SN agreement, as the extension route gate decided it (gate.ts
+     * step 4) - 'not_evaluated' when the gate closed BEFORE the agreement step (legal switch / flags / a draft text);
+     * 'unreadable' is "couldn't check", never "not accepted". (Was the retired LinkedIn notice acknowledgement.)
+     */
+    readonly acceptance: SalesNavAgreementAcceptance;
     /** The TPIG Sales Navigator integration agreement text, as registered in the repository. */
     readonly providerAgreement: 'approved' | 'draft' | 'unavailable';
   };
@@ -51,8 +55,23 @@ export interface SalesNavReadiness {
 export interface SalesNavReadinessInput {
   /** The extension route gate (salesNavRouteGate for transport 'extension'), or null when it was not evaluated. */
   readonly extensionGate: SalesNavGateDecision | null;
-  readonly noticeWordingStatus: string;
-  readonly noticeAccepted: boolean | null;
+}
+
+/**
+ * accepted / not_accepted (accept or accept again) / unreadable ("couldn't check") / unavailable (G N-a: a DECIDED refusal
+ * that is Omnivyra's - provider_mismatch, draft_agreement, agreement_unavailable, tenant / provider unresolved,
+ * not_evaluated) / not_evaluated (the gate closed BEFORE the agreement step, or was not evaluated for this transport).
+ */
+export type SalesNavAgreementAcceptance = 'accepted' | 'not_accepted' | 'unreadable' | 'unavailable' | 'not_evaluated';
+/** P2: the company's SN agreement acceptance as the gate decided it (one classifier: contract.salesNavAgreementGateClass). */
+export function agreementAcceptanceFromGate(gate: SalesNavGateDecision | null): SalesNavAgreementAcceptance {
+  if (!gate) return 'not_evaluated';            // G N-b: no gate for this transport (rpa /setup) - not a read failure
+  if (gate.allowed === true) return 'accepted';
+  const c = salesNavAgreementGateClass(String(gate.reason ?? ''));
+  if (c === 'not_accepted' || c === 'changed') return 'not_accepted';
+  if (c === 'unreadable') return 'unreadable';
+  if (c === 'unavailable') return 'unavailable';  // G N-a: decided, and Omnivyra's - never "earlier steps"
+  return 'not_evaluated';                         // the gate closed before step 4 (legal / flags / notice_not_final)
 }
 
 export interface SalesNavReadinessDeps {
@@ -80,16 +99,22 @@ function gateReasons(gate: SalesNavGateDecision | null): SalesNavReadinessReason
   const r = String(gate.reason ?? '');
   if (r === 'legal_not_cleared') return ['legal_not_cleared'];
   if (r.startsWith('tenant_flag_off')) return ['tenant_flag_off'];
-  if (r === 'ack_missing' || r === 'ack_text_changed') return ['notice_not_accepted'];
   if (r === 'notice_not_final') return ['notice_not_final'];
-  return ['gate_not_checked'];                         // flag_unreadable / ack_unreadable / anything unknown
+  // P2 (CT D1): the SN agreement - accepting it (again) is the customer's action; unreadable / Omnivyra's -> not checked
+  const agreement = salesNavAgreementGateClass(r);
+  if (agreement === 'not_accepted' || agreement === 'changed') return ['notice_not_accepted'];
+  // G S3: a DECIDED refusal that is Omnivyra's (provider_mismatch, draft_agreement, agreement_unavailable, tenant /
+  // provider unresolved, not_evaluated) is named as Omnivyra's - never "couldn't check"
+  if (agreement === 'unavailable') return ['provider_agreement_unavailable'];
+  return ['gate_not_checked'];                         // flag_unreadable / tpig_agreement:unreadable / anything unknown
 }
 
 export function buildSalesNavReadiness(input: SalesNavReadinessInput, deps: SalesNavReadinessDeps = {}): SalesNavReadiness {
   const env = deps.env ?? process.env;
   const extensionLegal = salesNavLegalCleared('extension', env);
   const playwrightLegal = salesNavLegalCleared('rpa', env);
-  const mode = tpigEnforcementMode(env);
+  // P1a: the mode for the SALESNAV category (unlisted in TPIG_ENFORCED_CATEGORIES -> off -> governance_off).
+  const mode = tpigEnforcementModeFor('salesnav', env);
   const agreement = (deps.providerAgreement ?? salesNavProviderAgreementStatus)();
   const loginDisabled = deps.rpaLoginDisabled ?? SALESNAV_PLAYWRIGHT_LOGIN_BLOCKED;
 
@@ -115,7 +140,7 @@ export function buildSalesNavReadiness(input: SalesNavReadinessInput, deps: Sale
   return {
     providerAuthorisation: { extension: extensionLegal, playwright: playwrightLegal },
     customerAgreement: {
-      notice: { wordingStatus: input.noticeWordingStatus, accepted: input.noticeAccepted },
+      acceptance: agreementAcceptanceFromGate(input.extensionGate),
       providerAgreement: agreement,
     },
     engines: { chrome: engine(chrome), playwright: engine(playwright) },

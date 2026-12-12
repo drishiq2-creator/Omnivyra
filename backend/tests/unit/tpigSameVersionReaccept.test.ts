@@ -21,7 +21,7 @@ const ADMIN_2 = '55555555-5555-4555-8555-555555555555';
 const NOW = new Date('2027-03-15T12:00:00.000Z');
 
 const approved = (over: Record<string, unknown> = {}) => ({
-  agreementId: 'provider-social-linkedin', kind: 'provider', providerKey: 'social:linkedin', version: 'v1', status: 'approved',
+  agreementId: 'provider-crm-hubspot', kind: 'provider', providerKey: 'crm:hubspot', version: 'v1', status: 'approved',
   publishedAt: '2027-03-01T00:00:00.000Z', material: true, title: 'LinkedIn test agreement',
   sections: [{ heading: 'Synthetic', body: 'Synthetic test text.' }], scopes: ['openid', 'w_member_social'], ...over,
 });
@@ -33,13 +33,13 @@ const a = parseAgreement(approved() as never);
 const row = (over: Partial<TpigLedgerRow> = {}, metaOver: Record<string, unknown> = {}): TpigLedgerRow => ({
   id: '44444444-4444-4444-8444-444444444444', consent_version: 'v1', granted_by: ADMIN, granted_at: '2027-03-02T00:00:00.000Z',
   revoked_at: null, scope_snapshot: ['openid', 'w_member_social'],
-  metadata: { agreement_id: 'provider-social-linkedin', agreement_status: 'approved', text_sha256: a.textSha256,
+  metadata: { agreement_id: 'provider-crm-hubspot', agreement_status: 'approved', text_sha256: a.textSha256,
     idempotency_key: `${ADMIN}:client-key-first`, ...metaOver },
   ...over,
 });
 
 const base = {
-  organizationId: ORG, userId: ADMIN, kind: 'provider' as const, providerKey: 'social:linkedin', shownVersion: 'v1',
+  organizationId: ORG, userId: ADMIN, kind: 'provider' as const, providerKey: 'crm:hubspot', shownVersion: 'v1',
   shownTextSha256: a.textSha256, legalCompanyName: 'Acme Holdings Ltd', authorityConfirmed: true, acceptedByName: 'Ada Admin',
   timezone: 'Asia/Kolkata', idempotencyKey: 'client-key-second',
 };
@@ -49,7 +49,7 @@ describe('TPIG: no second acceptance of the same, current version', () => {
   it('a current acceptance of v1 exists -> a NEW key is refused already_accepted_current_version (409), nothing recorded', async () => {
     const rows = [row()];
     // the scenario EXISTS: the governance rule says this company's v1 acceptance is current
-    expect(decideFromRows({ agreement: a, providerKey: 'social:linkedin', rows, now: NOW }).state).toBe('current');
+    expect(decideFromRows({ agreement: a, providerKey: 'crm:hubspot', rows, now: NOW }).state).toBe('current');
     const record = jest.fn(async () => ok);
     const readRows = jest.fn(async () => rows);
     const e = await acceptIntegrationAgreement(base, { catalogue: c, isAdmin: async () => true, record, readRows, now: () => NOW }).catch((x) => x);
@@ -58,7 +58,7 @@ describe('TPIG: no second acceptance of the same, current version', () => {
     expect(acceptRefusalStatus(e.code)).toBe(409);
     expect(record).not.toHaveBeenCalled();
     // read for THIS company and THIS provider's ledger platform
-    expect(readRows).toHaveBeenCalledWith(ORG, 'tpig_provider_agreement', 'tpig:social:linkedin');
+    expect(readRows).toHaveBeenCalledWith(ORG, 'tpig_provider_agreement', 'tpig:crm:hubspot');
   });
 
   it('another Company Admin of the same company is refused too (the acceptance is per company, not per admin)', async () => {
@@ -83,7 +83,7 @@ describe('TPIG: no second acceptance of the same, current version', () => {
     ['the accepted version is an OLDER one (superseded by v1)', [row({ consent_version: 'v0' })]],
     ['the wording changed under the same version', [row({}, { text_sha256: 'f'.repeat(64) })]],
   ])('CONTROL: %s -> the acceptance is recorded', async (_n, rows) => {
-    expect(decideFromRows({ agreement: a, providerKey: 'social:linkedin', rows: rows as TpigLedgerRow[], now: NOW }).state).not.toBe('current');
+    expect(decideFromRows({ agreement: a, providerKey: 'crm:hubspot', rows: rows as TpigLedgerRow[], now: NOW }).state).not.toBe('current');
     const record = jest.fn(async () => ok);
     const r = await acceptIntegrationAgreement(base, { catalogue: c, isAdmin: async () => true, record, readRows: async () => rows as TpigLedgerRow[] });
     expect(r).toMatchObject({ ...ok, agreementVersion: 'v1' });

@@ -112,13 +112,13 @@ const CONSENT = '44444444-4444-4444-8444-444444444444';
 
 // Non-ASCII on purpose (em dash, curly quotes, rupee sign): the embedded copy must keep every byte.
 const TEXT = renderAgreementText({
-  agreementId: 'provider-social-linkedin', version: 'v1', title: 'LinkedIn — synthetic “test” agreement ₹',
+  agreementId: 'provider-crm-hubspot', version: 'v1', title: 'LinkedIn — synthetic “test” agreement ₹',
   sections: [{ heading: 'Scope', body: 'Synthetic test text for example.test only.' }],
 });
 
 const docRow = (over: Partial<AgreementDocumentRow> = {}): AgreementDocumentRow => ({
-  id: DOC_A, organization_id: ORG_A, consent_record_id: CONSENT, agreement_kind: 'provider', provider_key: 'social:linkedin',
-  integration_name: 'LinkedIn publishing', provider_display_name: 'LinkedIn', agreement_id: 'provider-social-linkedin', agreement_version: 'v1',
+  id: DOC_A, organization_id: ORG_A, consent_record_id: CONSENT, agreement_kind: 'provider', provider_key: 'crm:hubspot',
+  integration_name: 'LinkedIn publishing', provider_display_name: 'LinkedIn', agreement_id: 'provider-crm-hubspot', agreement_version: 'v1',
   agreement_status: 'approved', accepted_text: TEXT, text_sha256: sha256Hex(TEXT), accepted_scopes: ['openid', 'w_member_social'],
   declarations: null, accepted_by: ADMIN, accepted_by_name: 'Synthetic Admin', accepted_by_role: 'COMPANY_ADMIN',
   legal_company_name: 'Example Test Pvt Ltd', authority_declaration: 'I confirm that I am authorised to accept this agreement and bind Example Test Pvt Ltd to its applicable terms.',
@@ -147,8 +147,8 @@ describe('renderer', () => {
     const { pdf } = await renderAgreementDocumentPdf(docRow());
     expect(pdf.subarray(0, 5).toString('latin1')).toBe('%PDF-');
     const t = visibleText(pdf);
-    for (const v of [DOC_A, ORG_A, CONSENT, 'Example Test Pvt Ltd', 'LinkedIn', 'social:linkedin', 'LinkedIn publishing',
-      'provider-social-linkedin', 'v1', ADMIN, 'Synthetic Admin', 'COMPANY_ADMIN', '2027-03-15T12:00:00.000Z',
+    for (const v of [DOC_A, ORG_A, CONSENT, 'Example Test Pvt Ltd', 'LinkedIn', 'crm:hubspot', 'LinkedIn publishing',
+      'provider-crm-hubspot', 'v1', ADMIN, 'Synthetic Admin', 'COMPANY_ADMIN', '2027-03-15T12:00:00.000Z',
       '2027-03-15 17:30:00 (Asia/Kolkata, GMT+05:30)', 'bind Example Test Pvt Ltd', 'openid, w_member_social',
       sha256Hex(TEXT), 'Third-party platform', 'Integration provided by: Omnivyra']) {
       expect(t).toContain(v);
@@ -256,14 +256,14 @@ describe('store', () => {
   it('documentRenderHook loads the row tenant-scoped; another tenant id for the same document finds nothing', async () => {
     mockTables.integration_agreement_documents = [docRow() as unknown as Row];
     const hook = documentRenderHook();
-    const ctx = (org: string) => ({ organizationId: org, kind: 'provider' as const, providerKey: 'social:linkedin', result: { replayed: false, consentRecordId: CONSENT, documentId: DOC_A } });
+    const ctx = (org: string) => ({ organizationId: org, kind: 'provider' as const, providerKey: 'crm:hubspot', result: { replayed: false, consentRecordId: CONSENT, documentId: DOC_A } });
     await expect(hook.run(ctx(ORG_B))).rejects.toMatchObject({ reason: 'row_not_found' });
     expect(mockStorage.uploads).toHaveLength(0);
     await expect(hook.run(ctx(ORG_A))).resolves.toMatchObject({ status: 'recorded' });
   });
 
   it('renderPendingDocuments renders a HISTORICAL row from its stored text, never from the current template', async () => {
-    const catalogueText = getAgreementCatalogue().agreements.get('provider-social-linkedin')!.text;
+    const catalogueText = getAgreementCatalogue().agreements.get('provider-crm-hubspot')!.text;
     const historical = TEXT; // differs from the current catalogue wording
     expect(historical).not.toBe(catalogueText);
     mockTables.integration_agreement_documents = [

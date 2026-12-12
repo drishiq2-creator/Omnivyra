@@ -58,29 +58,29 @@ describe('SF-1: idempotency', () => {
   });
 
   it('a replay answers with the STORED agreement id/version from the database', async () => {
-    const li = { agreementId: 'provider-social-linkedin', kind: 'provider', providerKey: 'social:linkedin', version: 'v2', status: 'approved',
+    const li = { agreementId: 'provider-crm-hubspot', kind: 'provider', providerKey: 'crm:hubspot', version: 'v2', status: 'approved',
       publishedAt: '2027-03-01T00:00:00.000Z', material: true, title: 'T', sections: [{ heading: 'S', body: 'B' }], scopes: [] };
     const c = loadAgreementCatalogue(catalogueJson as never, [li] as never);
     const a = parseAgreement(li as never);
     mockRpc.mockResolvedValue({ data: { replayed: true, consent_record_id: '66666666-6666-4666-8666-666666666666',
-      document_id: '77777777-7777-4777-8777-777777777777', agreement_id: 'provider-social-linkedin', agreement_version: 'v1' }, error: null });
+      document_id: '77777777-7777-4777-8777-777777777777', agreement_id: 'provider-crm-hubspot', agreement_version: 'v1' }, error: null });
     const r = await acceptIntegrationAgreement({
-      organizationId: ORG, userId: ADMIN, kind: 'provider', providerKey: 'social:linkedin', shownVersion: 'v2', shownTextSha256: a.textSha256,
+      organizationId: ORG, userId: ADMIN, kind: 'provider', providerKey: 'crm:hubspot', shownVersion: 'v2', shownTextSha256: a.textSha256,
       legalCompanyName: 'Acme', authorityConfirmed: true, acceptedByName: 'Ada', timezone: 'UTC', idempotencyKey: 'key-00000001',
     }, { catalogue: c, isAdmin: async () => true, readRows: async () => [] });
     expect(r).toMatchObject({ replayed: true, agreementVersion: 'v1' });
     // the payload carried the display name as accepted (renderer nit)
-    expect((mockRpc.mock.calls[0][1] as { p: Record<string, unknown> }).p.provider_display_name).toBe('LinkedIn');
+    expect((mockRpc.mock.calls[0][1] as { p: Record<string, unknown> }).p.provider_display_name).toBe('HubSpot');
   });
 
   it('idempotency_conflict surfaces as a TpigAcceptRefused', async () => {
-    const li = { agreementId: 'provider-social-linkedin', kind: 'provider', providerKey: 'social:linkedin', version: 'v1', status: 'approved',
+    const li = { agreementId: 'provider-crm-hubspot', kind: 'provider', providerKey: 'crm:hubspot', version: 'v1', status: 'approved',
       publishedAt: '2027-03-01T00:00:00.000Z', material: true, title: 'T', sections: [{ heading: 'S', body: 'B' }], scopes: [] };
     const c = loadAgreementCatalogue(catalogueJson as never, [li] as never);
     const a = parseAgreement(li as never);
     mockRpc.mockResolvedValue({ data: null, error: { code: 'TP409', message: 'x' } });
     const e = await acceptIntegrationAgreement({
-      organizationId: ORG, userId: ADMIN, kind: 'provider', providerKey: 'social:linkedin', shownVersion: 'v1', shownTextSha256: a.textSha256,
+      organizationId: ORG, userId: ADMIN, kind: 'provider', providerKey: 'crm:hubspot', shownVersion: 'v1', shownTextSha256: a.textSha256,
       legalCompanyName: 'Acme', authorityConfirmed: true, acceptedByName: 'Ada', timezone: 'UTC', idempotencyKey: 'key-00000001',
     }, { catalogue: c, isAdmin: async () => true, readRows: async () => [] }).catch((x) => x);
     expect(e).toBeInstanceOf(TpigAcceptRefused);

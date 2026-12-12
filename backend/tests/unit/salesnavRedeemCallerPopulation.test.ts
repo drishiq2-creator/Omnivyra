@@ -69,14 +69,23 @@ import { filesMatching, isTestPath, repoRoot, scannedSourceCount, SOURCE_GLOBS, 
 const ROOT = repoRoot();   // one git rev-parse for this file (the helper itself resolves the root per call)
 
 // Allow-lists (repo-relative, forward slashes). EMPTY today, except the revoke list (a SUBSET pin, see above).
-const ALLOWED_REVOKE_CALLERS: string[] = ['backend/apiHandlers/salesNav/remoteLoginDisconnect.ts'];
-const ALLOWED_REDEEM_CALLERS: string[] = [];
-const ALLOWED_CREATE_GRANT_CALLERS: string[] = [];
+// SN B3 (2026-12-10) added, each for G:
+//   ACCESS_ADMIN = the Company Admin routes. Every actor argument (p_invited_by / p_granted_by / p_actor) is the
+//     signed-in admin (tenant.userId), never request input; revoke_salesnav_usage_grants is called with p_grant_id given
+//     and p_owner_user_id NULL (exactly one grant, reason admin_revoked fixed); usable() is THE rule for its list; its one
+//     direct grants read is the admin's DISPLAY list (state from the row; usability only from usable()).
+//   INVITED_REDEEM = the invited member's redeem: p_user_id / p_organization_id = the verified extension SESSION,
+//     p_member_id = the extension's ATTESTED member of the signed /bind request, canonicalised (bindHandler).
+const ACCESS_ADMIN = 'backend/apiHandlers/salesNav/accountAccessAdmin.ts';
+const INVITED_REDEEM = 'backend/services/salesNav/accountInvitations.ts';
+const ALLOWED_REVOKE_CALLERS: string[] = ['backend/apiHandlers/salesNav/remoteLoginDisconnect.ts', ACCESS_ADMIN];
+const ALLOWED_REDEEM_CALLERS: string[] = [INVITED_REDEEM];
+const ALLOWED_CREATE_GRANT_CALLERS: string[] = [ACCESS_ADMIN];
 const ALLOWED_CONSENT_GRANT_CALLERS: string[] = [];
-const ALLOWED_USABLE_CALLERS: string[] = [];
-const ALLOWED_CREATE_INVITATION_CALLERS: string[] = [];
-const ALLOWED_REVOKE_INVITATION_CALLERS: string[] = [];
-const ALLOWED_DIRECT_GRANT_READERS: string[] = [];
+const ALLOWED_USABLE_CALLERS: string[] = [ACCESS_ADMIN];
+const ALLOWED_CREATE_INVITATION_CALLERS: string[] = [ACCESS_ADMIN];
+const ALLOWED_REVOKE_INVITATION_CALLERS: string[] = [ACCESS_ADMIN];
+const ALLOWED_DIRECT_GRANT_READERS: string[] = [ACCESS_ADMIN];
 const ALLOWED_DIRECT_GRANT_WRITERS: string[] = [];
 const ALLOWED_DIRECT_INVITATION_WRITERS: string[] = [];
 const ALLOWED_INVITATION_CREATED_AT_FILES: string[] = [];
@@ -327,12 +336,18 @@ describe('SN B2 caller population (080)', () => {
           fs.writeFileSync(path.join(root, rel), text);
         }
         const extraFiles = plants.map(([rel]) => rel);
-        expect(mentions('redeem_salesnav_account_invitation')({ extraFiles })).toEqual([plants[0][0]]);
-        expect(mentions('consent_salesnav_usage_grant')({ extraFiles })).toEqual([plants[1][0]]);
-        expect(directGrantReader({ extraFiles })).toEqual([plants[2][0]]);
-        expect(directInvitationWrite({ extraFiles })).toEqual([plants[3][0]]);
+        // SN B3: the real populations are no longer empty, so each pin must find EXACTLY its allow-listed real callers
+        // PLUS the plant (the plant is caught; nothing else appears)
+        const plus = (allowed: readonly string[], plant: string) => [...allowed, plant].sort();
+        expect([...mentions('redeem_salesnav_account_invitation')({ extraFiles })].sort()).toEqual(plus(ALLOWED_REDEEM_CALLERS, plants[0][0]));
+        expect([...mentions('consent_salesnav_usage_grant')({ extraFiles })].sort()).toEqual(plus(ALLOWED_CONSENT_GRANT_CALLERS, plants[1][0]));
+        expect([...directGrantReader({ extraFiles })].sort()).toEqual(plus(ALLOWED_DIRECT_GRANT_READERS, plants[2][0]));
+        expect([...directInvitationWrite({ extraFiles })].sort()).toEqual(plus(ALLOWED_DIRECT_INVITATION_WRITERS, plants[3][0]));
         // ...and each of those pins would now fail (none of the four paths is on its allow-list)
+        expect(satisfies(mentions('redeem_salesnav_account_invitation')({ extraFiles }), ALLOWED_REDEEM_CALLERS)).toBe(false);
+        expect(satisfies(mentions('consent_salesnav_usage_grant')({ extraFiles }), ALLOWED_CONSENT_GRANT_CALLERS)).toBe(false);
         expect(satisfies(directGrantReader({ extraFiles }), ALLOWED_DIRECT_GRANT_READERS)).toBe(false);
+        expect(satisfies(directInvitationWrite({ extraFiles }), ALLOWED_DIRECT_INVITATION_WRITERS)).toBe(false);
       } finally {
         for (const d of dirs) fs.rmSync(d, { recursive: true, force: true });
       }
@@ -488,5 +503,29 @@ describe('SN B2 caller population (080)', () => {
         expect(isDirectGrantWrite(real + "\nconst w = () => table('salesnav_account_usage_grants').update({ revoked_at: null });\n")).toBe(true);
       });
     });
+  });
+});
+
+// G F4 (B3): redeemExtensionInvitation's member argument is security-relevant (it must be the extension's ATTESTED
+// member of a signed /bind request), so its callers are pinned exactly: the defining module and bindHandler only.
+describe('SN B3: callers of redeemExtensionInvitation (the invited redeem wrapper)', () => {
+  const NAME = word('redeemExtensionInvitation');
+  const DEFINER = 'backend/services/salesNav/accountInvitations.ts';
+  const ALLOWED_REDEEM_WRAPPER_CALLERS = ['backend/apiHandlers/salesNav/extensionRoutes.ts'];
+  test('the callers are EXACTLY bindHandler\'s file (plus the definer)', () => {
+    expect(filesMatching(NAME)).toEqual([DEFINER, ...ALLOWED_REDEEM_WRAPPER_CALLERS].sort());
+  });
+  test('control: a new caller (fixture) is detected and would fail the pin', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sn-b3-redeem-'));
+    try {
+      const abs = path.join(dir, 'caller.ts');
+      fs.writeFileSync(abs, "import { redeemExtensionInvitation } from 'x';\nexport const f = (b: any) => redeemExtensionInvitation('i', 'u', 'o', b.memberId);\n");
+      const rel = path.relative(ROOT, abs).replace(/\\/g, '/');
+      const found = filesMatching(NAME, { extraFiles: [abs] });
+      expect(found).toEqual([DEFINER, ...ALLOWED_REDEEM_WRAPPER_CALLERS, rel].sort());
+      expect(found).not.toEqual([DEFINER, ...ALLOWED_REDEEM_WRAPPER_CALLERS].sort());
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

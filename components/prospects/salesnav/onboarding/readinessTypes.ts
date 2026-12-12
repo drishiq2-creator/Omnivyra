@@ -17,10 +17,12 @@
  */
 
 /** Who has to act for a step to move. */
-export type OnboardingActor = 'customer' | 'omnivyra_admin' | 'external_provider';
+/** walk gap 6 (CT 2026-12-12): 'company_admin' - the company's Company Admin acts (060: attests the team's seats). */
+export type OnboardingActor = 'customer' | 'company_admin' | 'omnivyra_admin' | 'external_provider';
 
 export const ACTOR_LABEL: Readonly<Record<OnboardingActor, string>> = Object.freeze({
   customer: 'Your company',
+  company_admin: 'Your Company Admin',
   omnivyra_admin: 'Omnivyra',
   external_provider: 'LinkedIn (external provider)',
 });

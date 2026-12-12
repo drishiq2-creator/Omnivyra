@@ -12,6 +12,7 @@
 import type { ControlPlaneSubmitResult } from './salesNavEngineSelection';
 import type { ExtensionIneligibleReason } from '../sessionAvailability/sessionAvailability';
 import { SALESNAV_LEGAL_STOP_BODY } from '../salesNav/gate';
+import { salesNavAgreementGateClass } from '../salesNav/contract';
 
 /** Who runs the list, in the customer's words. 'cloud_browser' is the Playwright engine ('rpa' internally). */
 export type CustomerEngine = 'extension' | 'cloud_browser';
@@ -33,7 +34,7 @@ export type CustomerActionCode =
   | 'sign_in_linkedin'    // LinkedIn signed the user out / asked for a check
   | 'resume_run'          // the engine stopped before reading (paused_engine_unavailable): Resume continues it
   | 'update_extension'
-  | 'accept_notice'       // the LinkedIn notice must be (re)accepted
+  | 'accept_notice'       // the Sales Navigator agreement must be (re)accepted (P2: was the LinkedIn notice)
   | 'review_needed'       // a page may have been read and was not confirmed: a review in Omnivyra first
   | 'start_again'
   | 'finish_open_run'
@@ -63,7 +64,7 @@ const ACTION_TEXT: Record<CustomerActionCode, string> = {
   sign_in_linkedin: 'Sign in to LinkedIn in Chrome, then press Resume.',
   resume_run: 'Press Resume to continue from the same page.',
   update_extension: 'Update the Omnivyra Sales Navigator extension, then start again.',
-  accept_notice: 'Read and accept the LinkedIn notice on this page.',
+  accept_notice: 'A Company Admin reads and accepts the Sales Navigator agreement in Sales Navigator settings.',
   review_needed: 'A page may have been read but was not confirmed. It needs a review in Omnivyra before this list can continue; nothing more is read until then.',
   start_again: 'Start the extraction again.',
   finish_open_run: 'Finish or cancel the Sales Navigator extraction that is already open for your LinkedIn account.',
@@ -102,25 +103,27 @@ export type GateCategory = 'legal_not_cleared' | 'notice_not_accepted' | 'notice
 export function gateCategory(reason: unknown): GateCategory {
   const r = typeof reason === 'string' ? reason : '';
   if (r === 'legal_not_cleared') return 'legal_not_cleared';
-  if (r === 'ack_missing') return 'notice_not_accepted';
-  if (r === 'ack_text_changed') return 'notice_changed';
   // integration 2026-12-04: the notice is not final (placeholder / draft) - Omnivyra's to fix, never "accept it"
   if (r === 'notice_not_final') return 'unavailable';
   if (r.startsWith('tenant_flag_off')) return 'not_enabled';
-  if (r === 'tpig_agreement:unreadable') return 'unreadable';
-  if (r.startsWith('tpig_agreement')) return 'agreement_missing';
+  // P2 (CT D1): ONE classifier for the agreement states (the route gate's step 4 and execution governance's TPIG check)
+  const agreement = salesNavAgreementGateClass(r);
+  if (agreement === 'unreadable') return 'unreadable';
+  if (agreement === 'not_accepted') return 'notice_not_accepted';
+  if (agreement === 'changed') return 'notice_changed';
+  if (agreement === 'unavailable') return 'agreement_missing';
   // round 32: the account gate (salesNav/accountEligibilityGate.ts) - its read failures end ':unreadable' (above)
   if (r === 'account_eligibility:unreadable') return 'unreadable';
   if (r === 'account_eligibility:subscription_unverified') return 'subscription_unverified';
   if (r.startsWith('account_eligibility:')) return 'account_not_eligible';
-  if (r.startsWith('flag_unreadable') || r === 'ack_unreadable' || r === 'gate_unreadable') return 'unreadable';
+  if (r.startsWith('flag_unreadable') || r === 'gate_unreadable') return 'unreadable';
   return 'unavailable';
 }
 
 const GATE_MESSAGE: Record<GateCategory, string> = {
   legal_not_cleared: 'Sales Navigator extraction is not yet enabled. Omnivyra enables it after its legal review.',
-  notice_not_accepted: 'Please read and accept the LinkedIn notice to continue.',
-  notice_changed: 'The LinkedIn notice has changed. Please read and accept it again.',
+  notice_not_accepted: 'Your company has not accepted the Sales Navigator agreement. A Company Admin accepts it to continue.',
+  notice_changed: 'The Sales Navigator agreement has changed. A Company Admin reads and accepts it again to continue.',
   not_enabled: 'Sales Navigator extraction is not switched on for your company yet.',
   agreement_missing: 'Sales Navigator extraction is not available for your company yet: the agreement Omnivyra needs for it is not in place.',
   subscription_unverified: 'Sales Navigator extraction is not available for your LinkedIn account yet: Omnivyra has not verified a Sales Navigator subscription for it, so nothing is read.',

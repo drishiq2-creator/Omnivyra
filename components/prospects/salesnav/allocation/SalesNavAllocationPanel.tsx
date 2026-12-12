@@ -21,12 +21,35 @@ export const ERROR_TEXT: Record<string, string> = {
   NOT_OWNED: 'That account is not linked to this company.',
   FORBIDDEN: 'Only a company administrator of this company can change allocations.',
   ALLOWANCE_ADMIN_REQUIRED: 'Only a company administrator of this company can change allocations.',
+  // walk gap 9 (CT 2026-12-12): every other code the allocation route answers (each is DEFINITE - nothing was written).
+  // WRITE_FAILED is deliberately absent: it may follow a commit, so it reads "could not be confirmed".
+  COMPANY_REQUIRED: 'No company was named, so nothing was changed. Reload the page and try again.',
+  COMPANY_MISMATCH: 'The change named a different company, so nothing was changed. Reload the page and try again.',
+  ACCOUNT_KEY_REQUIRED: 'That account could not be identified, so nothing was changed. Reload the page and try again.',
+  INVALID: 'That change is not valid, so nothing was changed.',
+  UNREADABLE: 'Sales Navigator data could not be read right now, so nothing was changed. Try again in a moment.',
+  ROLE_UNREADABLE: 'Your role could not be checked right now, so nothing was changed. Try again in a moment.',
+  NOT_AUTHENTICATED: 'You are signed out, so nothing was changed. Sign in again, then retry.',
+  METHOD_NOT_ALLOWED: 'That request is not supported, so nothing was changed.',
 };
+const ALLOCATION_REFUSED = 'The change was refused, so the allocation was not changed. Reload to see the current allocation.';
+const ALLOCATION_UNCONFIRMED = 'The change could not be confirmed. Reload to see the current allocation, then try again.';
+/**
+ * walk gap 9: the words for an allocation write's answer. The route's code first; an unmapped 4xx is still a DEFINITE
+ * refusal (nothing changed); only a 5xx / no answer - which may follow a commit - is "could not be confirmed".
+ */
+export function allocationErrorText(status: number, code: unknown): string {
+  if (typeof code === 'string' && Object.prototype.hasOwnProperty.call(ERROR_TEXT, code)) return ERROR_TEXT[code];
+  if (status >= 400 && status < 500) return ALLOCATION_REFUSED;
+  return ALLOCATION_UNCONFIRMED;
+}
 export const REFUSAL_TEXT: Record<string, string> = {
   account_suspended: 'suspended by your company', not_eligible: 'no seat on record', eligibility_expired: 'seat record expired',
   company_not_entitled: 'company not entitled', company_suspended: 'company suspended', not_owner: 'not this company\'s account',
   attestation_agreement_lapsed: 'Seat attestation paused: the company\'s Sales Navigator agreement must be accepted again.',
   // owner brief §7 (display-only word): the allowance check lapses an attestation because a newer acceptance row exists
+  // G F1 on §3 (display-only word): the agreement is current but the attestation wording changed
+  attestation_wording_changed: 'Seat attestation paused: the attestation wording changed. Renew the attestation in Team seats.',
   attestation_newer_acceptance_live: 'Seat attestation not counted: a newer acceptance of the Sales Navigator agreement is on record. Withdraw the current acceptance, accept the agreement again, then record the attestation again.',
 };
 

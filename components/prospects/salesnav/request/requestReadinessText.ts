@@ -10,6 +10,7 @@ export type RequestBlockerCode =
   | 'identity_unreadable' | 'account_not_connected' | 'member_not_owned' | 'identity_mismatch'
   | 'free_linkedin_account' | 'subscription_expired' | 'subscription_unreadable' | 'subscription_unverified'
   | 'integration_unreadable' | 'integration_not_enabled' | 'integration_suspended' | 'notice_not_accepted' | 'notice_not_final'
+  | 'integration_agreement_unavailable'
   | 'consent_withdrawn' | 'agreement_superseded' | 'agreement_unreadable' | 'agreement_pending'
   | 'provider_authorisation_pending' | 'chrome_session_revoked' | 'no_execution_engine'
   | 'allowance_unreadable' | 'allowance_exhausted' | 'allowance_refused';
@@ -41,14 +42,15 @@ export const BLOCKER_TEXT: Readonly<Record<RequestBlockerCode, BlockerText>> = O
   member_not_owned: { why: 'The Sales Navigator account this request would use is no longer connected to your Omnivyra account.', next: 'Sign in the Sales Navigator extension again with the LinkedIn account you want to use, then press "Check again".', owner: 'you' },
   identity_mismatch: { why: 'A different LinkedIn account is signed in than the one connected to Omnivyra.', next: 'Sign in to LinkedIn in Chrome as the account you connected, or connect this one instead.', owner: 'you' },
   free_linkedin_account: { why: 'The connected LinkedIn account does not have Sales Navigator. Free LinkedIn accounts cannot be used.', next: 'Connect a LinkedIn account with an active Sales Navigator subscription.', owner: 'you' },
-  subscription_expired: { why: "The Sales Navigator seat record for the connected account has expired.", next: 'Ask your Omnivyra Super Admin to renew your Sales Navigator seat record (with current evidence of the seat), then press "Check again".', owner: 'omnivyra' },
+  subscription_expired: { why: "The Sales Navigator seat record for the connected account has expired.", next: 'Ask your Company Admin to renew the Sales Navigator seat attestation for the connected account (Team seats), then press "Check again".', owner: 'company_admin' },
   subscription_unreadable: { why: "We couldn't check the Sales Navigator subscription right now.", next: 'Press "Check again" in a moment.', owner: 'omnivyra' },
-  subscription_unverified: { why: 'Omnivyra has no Sales Navigator seat on record for the connected account. Until a seat is recorded, nothing is read.', next: 'Ask your Omnivyra Super Admin to record your Sales Navigator seat, then press "Check again".', owner: 'omnivyra' },
+  subscription_unverified: { why: 'Omnivyra has no Sales Navigator seat on record for the connected account. Until a seat is recorded, nothing is read.', next: 'Ask your Company Admin to attest your Sales Navigator seat (Team seats), then press "Check again".', owner: 'company_admin' },
   integration_unreadable: { why: "We couldn't check whether Sales Navigator is switched on for your company.", next: 'Press "Check again" in a moment.', owner: 'omnivyra' },
   integration_not_enabled: { why: 'Sales Navigator extraction is not switched on for your company.', next: 'Ask Omnivyra to switch it on for your company.', owner: 'omnivyra' },
   integration_suspended: { why: 'Sales Navigator extraction is suspended for your company.', next: 'Contact Omnivyra support.', owner: 'omnivyra' },
-  notice_not_final: { why: "The LinkedIn notice is still awaiting Omnivyra's legal approval, so it cannot be relied on yet.", next: 'No action is needed from you. Omnivyra publishes the final notice after its legal review.', owner: 'omnivyra' },
-  notice_not_accepted: { why: 'The LinkedIn notice has not been accepted at its current version.', next: 'Read and accept the LinkedIn notice on this page.', owner: 'you' },
+  integration_agreement_unavailable: { why: 'Sales Navigator is not available for your company yet: the agreement it needs is not in place on Omnivyra\'s side.', next: 'No action is needed from you. Omnivyra resolves it.', owner: 'omnivyra' },
+  notice_not_final: { why: "The Sales Navigator agreement is still awaiting Omnivyra's legal approval, so it cannot be relied on yet.", next: 'No action is needed from you. Omnivyra publishes the final agreement after its legal review.', owner: 'omnivyra' },
+  notice_not_accepted: { why: 'Your company has not accepted the Sales Navigator agreement at its current version.', next: 'A Company Admin reads and accepts the Sales Navigator agreement in Sales Navigator settings.', owner: 'you' },
   consent_withdrawn: { why: "Your company's agreement for Sales Navigator was withdrawn, so nothing can be read.", next: 'A company administrator can review and accept the agreement again.', owner: 'company_admin' },
   agreement_superseded: { why: 'The Sales Navigator agreement has a new version that has not been accepted.', next: 'A company administrator reviews and accepts the new version.', owner: 'company_admin' },
   agreement_unreadable: { why: "We couldn't check your company's Sales Navigator agreement right now.", next: 'Press "Check again" in a moment.', owner: 'omnivyra' },
@@ -66,12 +68,14 @@ export const BLOCKER_TEXT: Readonly<Record<RequestBlockerCode, BlockerText>> = O
  * the words, what is next, and who acts. A Company Admin can never make an account eligible (only a seat record can).
  */
 export const ALLOWANCE_REFUSAL_TEXT: Readonly<Record<string, BlockerText>> = Object.freeze({
-  not_eligible: { why: 'No Sales Navigator seat is recorded for this account, so its allowance is 0.', next: 'Ask your Omnivyra Super Admin to record your Sales Navigator seat.', owner: 'omnivyra' },
-  eligibility_expired: { why: 'The Sales Navigator seat record for this account has expired, so its allowance is 0.', next: 'Ask your Omnivyra Super Admin to renew your Sales Navigator seat record.', owner: 'omnivyra' },
+  not_eligible: { why: 'No Sales Navigator seat is recorded for this account, so its allowance is 0.', next: 'Ask your Company Admin to attest your Sales Navigator seat (Team seats).', owner: 'company_admin' },
+  eligibility_expired: { why: 'The Sales Navigator seat record for this account has expired, so its allowance is 0.', next: 'Ask your Company Admin to renew your Sales Navigator seat attestation (Team seats).', owner: 'company_admin' },
   // 060: a Company Admin attestation counts only while the company's agreement acceptance it was made under is current
   attestation_agreement_lapsed: { why: "Your company administrator attested this account's Sales Navigator seat, but your company's acceptance of the Sales Navigator agreement was withdrawn or a new version has not been accepted, so its allowance is 0.", next: 'Ask your company administrator to accept the current Sales Navigator agreement.', owner: 'company_admin' },
   // owner brief §7 (display-only word): the allowance check counts an attestation only while its acceptance is the
   // NEWEST acceptance row of the agreement; a newer one (even withdrawn) makes it 0 although the acceptance is current
+  // G F1 on §3 (display-only word): the acceptance is current, but the attestation was made under other wording
+  attestation_wording_changed: { why: "Your company administrator attested this account's Sales Navigator seat, but the attestation wording in the Sales Navigator agreement has changed since, so its allowance is 0.", next: 'Ask your company administrator to renew the seat attestation for this account in Team seats.', owner: 'company_admin' },
   attestation_newer_acceptance_live: { why: "Your company administrator attested this account's Sales Navigator seat under your company's current acceptance of the Sales Navigator agreement, but a newer acceptance of that agreement is also on record, so the allowance check does not count the attestation and its allowance is 0.", next: 'Ask your company administrator to withdraw the current acceptance, accept the Sales Navigator agreement again and then record the seat attestation again.', owner: 'company_admin' },
   company_not_entitled: { why: 'Your company has no Sales Navigator entitlement yet, so every account reads 0.', next: 'Ask your Omnivyra Super Admin to set your company\'s Sales Navigator entitlement.', owner: 'omnivyra' },
   company_suspended: { why: "Your company's Sales Navigator allowance is suspended.", next: 'Contact Omnivyra support.', owner: 'omnivyra' },

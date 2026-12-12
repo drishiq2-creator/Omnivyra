@@ -40,7 +40,7 @@ const json = (status: number, body: unknown) => ({ ok: status >= 200 && status <
 const ACK = { version: 'placeholder-v0', textSha256: 'a'.repeat(64), text: 'PLACEHOLDER', status: 'placeholder' };
 const STOP_READINESS = {
   providerAuthorisation: { extension: false, playwright: false },
-  customerAgreement: { notice: { wordingStatus: 'placeholder', accepted: false }, providerAgreement: 'draft' },
+  customerAgreement: { acceptance: 'not_evaluated', providerAgreement: 'draft' },   // P2 commit 2 (named): was notice { placeholder, false }
   engines: {
     chrome: { status: 'unavailable', reasons: ['legal_not_cleared', 'governance_off', 'provider_agreement_draft'] },
     playwright: { status: 'unavailable', reasons: ['legal_not_cleared', 'browser_login_disabled', 'governance_off', 'provider_agreement_draft'] },
@@ -229,5 +229,30 @@ describe('the readiness panel under the legal stop, through the REAL bridge (as 
     expect(await screen.findByRole('status')).toHaveTextContent('signed in to Omnivyra for this company');
     expect((global as any).fetch).toHaveBeenCalledWith('/api/extension/bootstrap', expect.objectContaining({ method: 'POST' }));
     expect(mockApiFetch.mock.calls.map((c) => String(c[0])).filter((u) => /\/api\/salesnav\/(bind|ack|runs)/.test(u))).toEqual([]);
+  });
+});
+
+// G C-3 (P2c3): the Customer agreement row (SalesNavReadinessPanel, P2) is pinned for every acceptance value x the
+// provider agreement approved / draft. "unreadable" is never "accept" / action; "not_accepted" is never "try again";
+// "unavailable" is Omnivyra's; "not_evaluated" names neither accept nor try again.
+describe('G C-3: the Customer agreement row follows readiness.customerAgreement.acceptance', () => {
+  const ROW: Record<string, { tone: string; text: RegExp; never: RegExp[] }> = {
+    accepted: { tone: 'ready', text: /has accepted the Sales Navigator agreement/, never: [/try again/i, /not accepted/i] },
+    not_accepted: { tone: 'action', text: /has not accepted the Sales Navigator agreement/, never: [/try again/i, /couldn't check/i] },
+    unreadable: { tone: 'unknown', text: /couldn't check/i, never: [/A Company Admin accepts/i, /has not accepted/i] },
+    unavailable: { tone: 'unavailable', text: /Omnivyra resolves this/, never: [/try again/i, /accepts it/i, /earlier steps/i] },
+    not_evaluated: { tone: 'unavailable', text: /earlier steps/, never: [/try again/i, /accepts it/i] },
+  };
+  const cases = Object.keys(ROW).flatMap((a) => (['approved', 'draft'] as const).map((p) => [a, p] as const));
+  it.each(cases)('acceptance %s, provider agreement %s', async (acceptance, providerAgreement) => {
+    const readiness = { ...STOP_READINESS, customerAgreement: { acceptance, providerAgreement } };
+    render(<SalesNavReadinessPanel companyId={COMPANY} readiness={readiness} bound={false} probe={jest.fn(async () => ({ detected: false }))} />);
+    const row = await screen.findByTestId('readiness-agreement');
+    const want = ROW[acceptance];
+    // a draft provider agreement makes the row unavailable whatever the acceptance (the text cannot be relied on)
+    expect(tone('agreement')).toBe(providerAgreement === 'draft' ? 'unavailable' : want.tone);
+    expect(row).toHaveTextContent(want.text);
+    for (const re of want.never) expect(row.textContent ?? '').not.toMatch(re);
+    expect(row).not.toHaveTextContent(/LinkedIn notice/);
   });
 });

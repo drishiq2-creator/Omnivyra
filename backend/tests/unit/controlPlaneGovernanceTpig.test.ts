@@ -9,7 +9,6 @@
 import { tpigSalesNavGovernance } from '../../services/automationControlPlane/governanceTpig';
 import { submitSalesNavExtraction, type EngineSelectionDeps } from '../../services/automationControlPlane/salesNavEngineSelection';
 import { salesNavRouteGate } from '../../services/salesNav/gate';
-import { SALESNAV_RESTRICTION_ACK } from '../../services/salesNav/restrictionAck';
 import { bindSalesNavMember } from '../../services/salesNav/store';
 import { decideIntegrationAgreement, TpigAgreementRequired } from '../../services/tpig/governanceService';
 import { LEDGER_UNREADABLE } from '../../services/tpig/integrationAgreementLedger';
@@ -21,10 +20,10 @@ import { ORG, approvedCatalogue, ledgerAccepting } from '../helpers/tpigGateHarn
 const CAT = approvedCatalogue();
 const ctx = { organizationId: ORG, initiatedBy: 'user-a' };
 const CLEARED = { SALESNAV_EXTENSION_LEGAL_CLEARED: 'true', SALESNAV_RPA_LEGAL_CLEARED: 'true' };
-const currentAck = { consent_version: SALESNAV_RESTRICTION_ACK.version } as never;
-// CT ruling 2026-12-04: the gate requires a FINAL notice; the repo's is a placeholder -> a final test notice by DI
-const flagsOn = { evaluate: async () => ({ enabled: true }) as never, readAck: async () => currentAck,
-  notice: { version: SALESNAV_RESTRICTION_ACK.version, status: 'final' } };
+// SN switch-on P2 (CT D1 2026-12-11) - NAMED CONTRACT CHANGE: the gate's steps 3-4 are the SN AGREEMENT (approved in
+// the catalogue + accepted). The REAL gate is opened with the APPROVED test catalogue and an ACCEPTING ledger (the real
+// decide), so - as before - the provider gate is open and the TPIG governance input alone decides the matrix.
+const flagsOn = { evaluate: async () => ({ enabled: true }) as never, catalogue: CAT, read: ledgerAccepting(CAT, 'all') as never };
 
 /** The REAL provider gate, with only its inputs injected. */
 const realGate = (env: Record<string, string | undefined>) =>
@@ -35,15 +34,15 @@ const accepting = () => jest.fn(ledgerAccepting(CAT, 'all'));
 const none = () => jest.fn(ledgerAccepting(CAT, []));
 const TPIG: Tpig[] = [
   { name: 'off (unset)', env: {}, read: accepting(), open: false, reason: 'tpig_agreement:not_evaluated' },
-  { name: 'off ("ENFORCE" is not a mode)', env: { TPIG_ENFORCEMENT_MODE: 'ENFORCE' }, read: accepting(), open: false, reason: 'tpig_agreement:not_evaluated' },
-  { name: 'observe + accepted', env: { TPIG_ENFORCEMENT_MODE: 'observe' }, read: accepting(), open: true, reason: 'cleared' },
-  { name: 'observe + not accepted', env: { TPIG_ENFORCEMENT_MODE: 'observe' }, read: none(), open: false, reason: 'tpig_agreement:required' },
-  { name: 'observe + ledger unreadable', env: { TPIG_ENFORCEMENT_MODE: 'observe' }, read: jest.fn(async () => LEDGER_UNREADABLE), open: false, reason: 'tpig_agreement:unreadable' },
-  { name: 'enforce + accepted', env: { TPIG_ENFORCEMENT_MODE: 'enforce' }, read: accepting(), open: true, reason: 'cleared' },
-  { name: 'enforce + not accepted', env: { TPIG_ENFORCEMENT_MODE: 'enforce' }, read: none(), open: false, reason: 'tpig_agreement:required' },
-  { name: 'enforce + ledger unreadable', env: { TPIG_ENFORCEMENT_MODE: 'enforce' }, read: jest.fn(async () => LEDGER_UNREADABLE), open: false, reason: 'tpig_agreement:unreadable' },
-  { name: 'enforce + ledger read throws', env: { TPIG_ENFORCEMENT_MODE: 'enforce' }, read: jest.fn(async () => { throw new Error('boom'); }), open: false, reason: 'tpig_agreement:unreadable' },
-  { name: 'enforce + repository (draft) catalogue', env: { TPIG_ENFORCEMENT_MODE: 'enforce' }, read: accepting(), catalogue: undefined as never, open: false, reason: 'tpig_agreement:draft_agreement' },
+  { name: 'off ("ENFORCE" is not a mode)', env: { TPIG_ENFORCEMENT_MODE: 'ENFORCE', TPIG_ENFORCED_CATEGORIES: 'salesnav' }, read: accepting(), open: false, reason: 'tpig_agreement:not_evaluated' },
+  { name: 'observe + accepted', env: { TPIG_ENFORCEMENT_MODE: 'observe', TPIG_ENFORCED_CATEGORIES: 'salesnav' }, read: accepting(), open: true, reason: 'cleared' },
+  { name: 'observe + not accepted', env: { TPIG_ENFORCEMENT_MODE: 'observe', TPIG_ENFORCED_CATEGORIES: 'salesnav' }, read: none(), open: false, reason: 'tpig_agreement:required' },
+  { name: 'observe + ledger unreadable', env: { TPIG_ENFORCEMENT_MODE: 'observe', TPIG_ENFORCED_CATEGORIES: 'salesnav' }, read: jest.fn(async () => LEDGER_UNREADABLE), open: false, reason: 'tpig_agreement:unreadable' },
+  { name: 'enforce + accepted', env: { TPIG_ENFORCEMENT_MODE: 'enforce', TPIG_ENFORCED_CATEGORIES: 'salesnav' }, read: accepting(), open: true, reason: 'cleared' },
+  { name: 'enforce + not accepted', env: { TPIG_ENFORCEMENT_MODE: 'enforce', TPIG_ENFORCED_CATEGORIES: 'salesnav' }, read: none(), open: false, reason: 'tpig_agreement:required' },
+  { name: 'enforce + ledger unreadable', env: { TPIG_ENFORCEMENT_MODE: 'enforce', TPIG_ENFORCED_CATEGORIES: 'salesnav' }, read: jest.fn(async () => LEDGER_UNREADABLE), open: false, reason: 'tpig_agreement:unreadable' },
+  { name: 'enforce + ledger read throws', env: { TPIG_ENFORCEMENT_MODE: 'enforce', TPIG_ENFORCED_CATEGORIES: 'salesnav' }, read: jest.fn(async () => { throw new Error('boom'); }), open: false, reason: 'tpig_agreement:unreadable' },
+  { name: 'enforce + repository (draft) catalogue', env: { TPIG_ENFORCEMENT_MODE: 'enforce', TPIG_ENFORCED_CATEGORIES: 'salesnav' }, read: accepting(), catalogue: undefined as never, open: false, reason: 'tpig_agreement:draft_agreement' },
 ];
 
 const gov = (t: Tpig) => tpigSalesNavGovernance({ env: t.env, read: t.read as never, catalogue: 'catalogue' in t ? t.catalogue : CAT, log: () => undefined });

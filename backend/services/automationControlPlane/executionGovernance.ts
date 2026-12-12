@@ -5,11 +5,12 @@
  *   lease claim / renew (extensionRoutes.leaseHandler), /next (loop.decideNextPage), /pages (loop.submitPage),
  *   resume (salesNavEngineSelection.resumeExtraction) - and, by Agent A, the in-process driver before it claims.
  *
- *   open        <=>  the provider's own route gate (gate.ts salesNavRouteGate: legal switch -> tenant flags -> ack) is
+ *   open        <=>  the provider's own route gate (gate.ts salesNavRouteGate: legal switch -> tenant flags -> the SN
+ *                    agreement approved -> the company's acceptance of it; P2 2026-12-11, was "-> ack") is
  *                    allowed AND the TPIG step (governanceTpig.ts; closed while TPIG is 'off') allows the engine.
- *   closed      a DECIDED refusal (legal_not_cleared, tenant_flag_off:*, ack_missing, ack_text_changed,
+ *   closed      a DECIDED refusal (legal_not_cleared, tenant_flag_off:*, notice_not_final,
  *               tpig_agreement:<state> incl. not_evaluated, ...). Callers that hold a run may close it refused/gate_closed.
- *   unreadable  a read that did not answer (gate_unreadable, flag_unreadable:*, ack_unreadable, tpig_agreement:unreadable,
+ *   unreadable  a read that did not answer (gate_unreadable, flag_unreadable:*, tpig_agreement:unreadable,
  *               a throwing port). NEVER a decision: callers refuse the request and WRITE NOTHING (B-Q6).
  *
  * Stopping work (pause, close, cancel, lease release) is never governed: it is always allowed.
@@ -52,7 +53,7 @@ export interface ExecutionGovernanceDeps {
 /** A refusal reason that is a failed READ, not a decision (fail closed, but never written as a decision). */
 export function isUnreadableGovernanceReason(reason: unknown): boolean {
   if (typeof reason !== 'string' || !reason) return true;
-  return reason === 'gate_unreadable' || reason === 'ack_unreadable' || reason.startsWith('flag_unreadable')
+  return reason === 'gate_unreadable' || reason.startsWith('flag_unreadable')
     || reason === 'tpig_agreement:unreadable' || reason.endsWith(':unreadable');
 }
 

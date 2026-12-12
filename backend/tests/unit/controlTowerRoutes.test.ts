@@ -166,7 +166,7 @@ describe('POST /api/salesnav/extractions (gate + governance stubbed OPEN - unit 
     expect(w.runs()).toHaveLength(1);
   });
   it('a closed tenant gate (notice not accepted) -> 403 GATE_CLOSED with a customer category + accept_notice; no run', async () => {
-    const w = await world({ engine: { gate: async () => ({ allowed: false, reason: 'ack_missing' }) } });
+    const w = await world({ engine: { gate: async () => ({ allowed: false, reason: 'tpig_agreement:required' }) } /* SN switch-on P2 (CT D1 2026-12-11), NAMED CONTRACT CHANGE: the gate reasons are tpig_agreement:<state> (was ack_*) */ });
     const res = await post(w);
     expect(res._status).toBe(403);
     expect(res._json).toMatchObject({ error: 'GATE_CLOSED', reason: 'notice_not_accepted', execution: { actions: [{ code: 'accept_notice' }] } });
@@ -234,7 +234,7 @@ describe('the customer execution view (pure)', () => {
   it('detail tokens: playwright reasons are not customer actions; unknown tokens and statuses are never echoed', () => {
     expect(interventionActions('extension:no_live_session,playwright:rpa_login_disabled')).toEqual(['pair_extension']);
     expect(interventionActions('extension:member_mismatch')).toEqual(['pair_extension', 'connect_linkedin']);
-    expect(interventionActions('extension:ack_missing,playwright:session_unavailable')).toEqual(['accept_notice']);
+    expect(interventionActions('extension:tpig_agreement:required,playwright:session_unavailable')).toEqual(['accept_notice']); // SN switch-on P2 (CT D1 2026-12-11), NAMED CONTRACT CHANGE: the gate reasons are tpig_agreement:<state> (was ack_*)
     expect(interventionActions('extension:presence_unreadable')).toEqual(['try_again']);
     const odd = run({ status: 'some_future_status_xyz', code: 'secret_code_xyz' });
     expect(JSON.stringify(odd)).not.toMatch(/xyz/);
