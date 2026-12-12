@@ -7,6 +7,10 @@
  * stays 'unknown' (the lost-response rule: write_failed may have committed; a synthetic / codeless 503 says nothing).
  * Every refusal row is paired with an 'unknown' CONTROL so the rule is not vacuous.
  */
+// A MODULE, not a global script (scoped tsc on the batch merge: TS2451 - its top-level const COMPANY collided with
+// another script test file's in one program; CI's full typecheck would see the same)
+export {};
+
 const mockApiFetch = jest.fn();
 jest.mock('@/lib/apiFetch', () => ({ apiFetch: (u: string, init?: unknown) => mockApiFetch(u, init) }));
 // eslint-disable-next-line @typescript-eslint/no-var-requires
