@@ -2,6 +2,7 @@ import { createApiRoute as __createApiRoute } from '../../../../lib/platform/rou
 import { NextApiRequest, NextApiResponse } from 'next';
 import { supabase } from '../../../../backend/db/supabaseClient';
 import { setToken, encryptTokenColumns, TokenObject } from '../../../../backend/auth/tokenStore';
+import { persistGrantedScopes } from '../../../../backend/auth/oauthScopePersistence';
 import { getOAuthCredentialsForPlatform } from '../../../../backend/auth/oauthCredentialResolver';
 import { getSupabaseUserFromRequest } from '../../../../backend/services/supabaseAuthService';
 import { decodeOAuthState } from '../../../../backend/auth/oauthState';
@@ -284,6 +285,22 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
     // Save encrypted tokens
     await setToken(accountId, tokenObj);
+    // G1 (YouTube capability matrix, CT 2026-12-12): record what Google actually GRANTED on the account, like the
+    // Facebook / Instagram / LinkedIn / X callbacks - social_accounts.granted_scopes stayed NULL for YouTube, so the
+    // capability / health views could not show its scopes. Best-effort: the token is already saved, so a scope write
+    // that is not persisted (or throws) only warns and never fails the connect (G m3).
+    // G C1: a token response with NO scope says nothing about the grant - writing [] would overwrite a known grant
+    // with "nothing granted". Then nothing is written and it is logged.
+    if (grantedScopes.length > 0) {
+      try {
+        const recorded = await persistGrantedScopes({ socialAccountId: accountId, platform: 'youtube', grantedScopes });
+        if (!recorded.persisted) console.warn('[youtube/callback] granted scopes not recorded', { accountId });
+      } catch (scopeErr: any) {
+        console.warn('[youtube/callback] granted scopes not recorded', { accountId, error: scopeErr?.message });
+      }
+    } else {
+      console.warn('[youtube/callback] token response carried no scope; granted scopes left as recorded', { accountId });
+    }
 
     console.log('✅ YouTube account saved successfully:', { accountId, accountName });
 
