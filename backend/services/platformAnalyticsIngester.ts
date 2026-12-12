@@ -121,7 +121,9 @@ export async function ingestLinkedInPost(
   const likes     = data?.likesSummary?.totalLikes ?? 0;
   const comments  = data?.commentsSummary?.totalFirstLevelComments ?? 0;
   const shares    = data?.shareStatistics?.shareCount ?? 0;
-  return { likes, comments, shares, views: 0, raw: data ?? {} };
+  // G F3: socialActions carries no view count, so views is NOT returned (stored null = not measured). It used to be a
+  // hard-coded `views: 0`, an invented zero.
+  return { likes, comments, shares, raw: data ?? {} };
 }
 
 export async function ingestLinkedInGrowth(
