@@ -116,6 +116,11 @@ $P -d postgres -c "CREATE DATABASE $MAIN TEMPLATE $TEMPLATE" || fail "create mai
 
 echo "== 2. acceptance suites"
 export ENCRYPTION_KEY="$(printf 'a%.0s' {1..64})" REDIS_URL=redis://127.0.0.1:6379 OPENAI_API_KEY=sk-placeholder CI=true
+# YT-01 2026-12-12: config/env.schema.ts requires these four (accept.ts -> tpigWiring -> agreementNotificationService ->
+# getCanonicalAppUrl -> config). UNROUTABLE public placeholders (the values jest-ci-env.sh / CI use), never a real project;
+# the refusal guard above still runs first, so a real value in the shell is refused before this line.
+export SUPABASE_URL=https://placeholder.supabase.co SUPABASE_SECRET_KEY=ci-hermetic-placeholder-secret \
+  NEXT_PUBLIC_SUPABASE_URL=https://placeholder.supabase.co NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY=ci-hermetic-placeholder-publishable
 export SN_ACCEPT_REQUIRED=1 SN_ACCEPT_OUT="$OUT" SN_ACCEPT_PG_URL="$BASE/$MAIN"
 cd "$ROOT"
 npx jest backend/tests/acceptance --runInBand --json --outputFile="$OUT/jest-results.json" >"$OUT/jest.log" 2>&1
