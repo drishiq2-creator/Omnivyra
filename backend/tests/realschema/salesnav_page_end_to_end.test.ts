@@ -53,7 +53,21 @@ jest.mock('../../db/writeOwner', () => {
     ownedDbRpc: async (fn: string, args: Record<string, unknown>) => {
       // 074's consume AND the 20270315000020 lease functions: every salesnav_* function runs on the real schema
       // ... and the real TPIG acceptance writer (P2: the gate reads the company's SN agreement acceptance)
-      if (/^salesnav_[a-z_]+$/.test(fn) || fn === 'tpig_record_acceptance') {
+      // tpig_record_acceptance(p jsonb) RETURNS jsonb (20270316000100): PostgREST answers a scalar function with the VALUE
+      // itself, which recordTpigAcceptance reads as data.consent_record_id / document_id / replayed - never a rows array
+      if (fn === 'tpig_record_acceptance') {
+        const { db } = require('./setup');
+        await db.query('SAVEPOINT snE2E_rpc');
+        try {
+          const r = await db.query('SELECT public.tpig_record_acceptance($1::jsonb) AS v', [JSON.stringify(args.p)]);
+          await db.query('RELEASE SAVEPOINT snE2E_rpc');
+          return { data: r.rows[0]?.v ?? null, error: null, status: 200 };
+        } catch (e: any) {
+          await db.query('ROLLBACK TO SAVEPOINT snE2E_rpc');
+          return { data: null, error: { code: e?.code, message: e?.message }, status: 400 };
+        }
+      }
+      if (/^salesnav_[a-z_]+$/.test(fn)) {
         const { db } = require('./setup');
         const keys = Object.keys(args);
         await db.query('SAVEPOINT snE2E_rpc');
@@ -84,7 +98,7 @@ const mockNoticeStatus = { v: 'final' };
 // run can pass step 3 with it. TEST ONLY, exactly as the synthetic acceptance does: an APPROVED SN agreement version
 // registered in THIS process's catalogue (never the repository), its status switchable here (default 'approved'); the
 // control switches it back to 'draft' and proves notice_not_final, and an approved-but-NOT-accepted company is refused
-// at step 4 (tpig_agreement:required) - the acceptance is real (acceptTpigAgreement -> tpig_record_acceptance).
+// at step 4 (tpig_agreement:required) - the acceptance is real (acceptIntegrationAgreement -> tpig_record_acceptance).
 const mockAgreementStatus = { v: 'approved' };
 jest.mock('../../services/tpig/agreementCatalogue', () => {
   const actual = jest.requireActual('../../services/tpig/agreementCatalogue');
@@ -127,7 +141,7 @@ const { ingestLeadBatch } = require('../../services/leadIngestion/orchestrator')
 const { toBatchRecord, registerSalesNavLeadSource } = require('../../services/salesNav/ingestAdapter');
 const { salesNavRouteGate } = require('../../services/salesNav/gate');
 const { recordSalesNavAck, SALESNAV_RESTRICTION_ACK } = require('../../services/salesNav/restrictionAck');
-const { acceptTpigAgreement } = require('../../services/tpig/acceptanceService');
+const { acceptIntegrationAgreement } = require('../../services/tpig/acceptanceService');
 const { getAgreementCatalogue, resolveAgreement } = require('../../services/tpig/agreementCatalogue');
 const { SALESNAV_EXTRACTION_FLAG, salesNavTransportFlag } = require('../../services/salesNav/gate');
 /* eslint-enable @typescript-eslint/no-var-requires */
@@ -174,7 +188,7 @@ beforeEach(() => { mockNoticeStatus.v = 'final'; mockAgreementStatus.v = 'approv
 async function acceptSalesNavAgreement() {
   const catalogue = getAgreementCatalogue();
   const a = resolveAgreement(catalogue, 'provider-salesnav-linkedin_sales_navigator');
-  const r = await acceptTpigAgreement({
+  const r = await acceptIntegrationAgreement({
     organizationId: ORG, userId: USER, kind: 'provider', providerKey: 'salesnav:linkedin_sales_navigator',
     shownVersion: a.version, shownTextSha256: a.textSha256, legalCompanyName: 'SalesNav E2E Ltd', authorityConfirmed: true,
     acceptedByName: 'SalesNav E2E Admin', timezone: 'Europe/London', requestedScopes: ['page_transfer'], idempotencyKey: 'sn-e2e-accept-0001',
