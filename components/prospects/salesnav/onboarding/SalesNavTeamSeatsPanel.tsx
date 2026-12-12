@@ -20,7 +20,8 @@ import React, { useCallback, useEffect, useState } from 'react';
 import { apiFetch } from '@/lib/apiFetch';
 
 type Member = {
-  memberId: string; state: 'verified' | 'unverified' | 'expired' | 'unreadable'; mechanism: string | null;
+  /** walk gap 4 (CT 2026-12-12): the opaque per-company key + a last-4 label - the member id never reaches this panel. */
+  accountKey: string; label: string; state: 'verified' | 'unverified' | 'expired' | 'unreadable'; mechanism: string | null;
   verifiedAt: string | null; expiresAt: string | null; evidenceRef: string | null;
   /** G F1: on a verified seat, whether it still counts (the server asks the run gate's adapter). */
   currency?: 'current' | 'agreement_lapsed' | 'wording_changed' | 'unreadable';
@@ -90,16 +91,16 @@ export default function SalesNavTeamSeatsPanel({ companyId }: { companyId: strin
   }, [url]);
   useEffect(() => { void load(); }, [load]);
 
-  const send = async (memberId: string, body: Record<string, unknown>) => {
-    setBusy(memberId); setError(null);
+  const send = async (accountKey: string, body: Record<string, unknown>) => {
+    setBusy(accountKey); setError(null);
     try {
-      const r = await apiFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...body, memberId }) });
+      const r = await apiFetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...body, accountKey }) });
       if (!r.ok) {
         let code = '';
         try { code = String(((await r.json()) as { error?: unknown }).error ?? ''); } catch { /* no body */ }
         setError(ERROR_TEXT[code] ?? 'That did not work. Try again in a moment.');
       } else {
-        setRef((x) => ({ ...x, [memberId]: '' })); setConfirmed((x) => ({ ...x, [memberId]: false })); setPaid((x) => ({ ...x, [memberId]: '' }));
+        setRef((x) => ({ ...x, [accountKey]: '' })); setConfirmed((x) => ({ ...x, [accountKey]: false })); setPaid((x) => ({ ...x, [accountKey]: '' }));
         // CT D-B: say which limit decided the expiry
         try {
           const a = ((await r.json()) as { attestation?: { expiresAt: string; bindingLimit: string; paidThrough: string } }).attestation;
@@ -112,10 +113,10 @@ export default function SalesNavTeamSeatsPanel({ companyId }: { companyId: strin
 
   const attest = (m: Member, d: Listing) => {
     if (!d.attestationText) return Promise.resolve();
-    const termDays = days[m.memberId] ? Number(days[m.memberId]) : d.defaults.termDays;
-    return send(m.memberId, {
-      action: m.state === 'unverified' ? 'attest' : 'renew', evidenceRef: (ref[m.memberId] ?? '').trim(), termDays,
-      paidThrough: paid[m.memberId] ?? '',
+    const termDays = days[m.accountKey] ? Number(days[m.accountKey]) : d.defaults.termDays;
+    return send(m.accountKey, {
+      action: m.state === 'unverified' ? 'attest' : 'renew', evidenceRef: (ref[m.accountKey] ?? '').trim(), termDays,
+      paidThrough: paid[m.accountKey] ?? '',
       consentTextVersion: d.attestationText.version, consentTextHash: d.attestationText.sha256,
     });
   };
@@ -151,37 +152,37 @@ export default function SalesNavTeamSeatsPanel({ companyId }: { companyId: strin
           <ul className="mt-2 space-y-2">
             {data.members.map((m) => {
               const canAttest = data.agreement.accepted && !!data.attestationText && m.state !== 'unreadable';
-              const ready = !!(ref[m.memberId] ?? '').trim() && /^\d{4}-\d{2}-\d{2}$/.test(paid[m.memberId] ?? '') && confirmed[m.memberId] === true && busy !== m.memberId;
+              const ready = !!(ref[m.accountKey] ?? '').trim() && /^\d{4}-\d{2}-\d{2}$/.test(paid[m.accountKey] ?? '') && confirmed[m.accountKey] === true && busy !== m.accountKey;
               return (
-                <li key={m.memberId} className="text-sm">
-                  <code>{m.memberId}</code>{' '}
-                  <span data-testid={`team-seat-${m.memberId}-state`}>{stateText(m)}</span>{' · '}
-                  <span data-testid={`team-seat-${m.memberId}-mechanism`}>{mechanismText(m.mechanism)}</span>
+                <li key={m.accountKey} className="text-sm">
+                  <span data-testid={`team-seat-${m.accountKey}-label`}>{m.label}</span>{' '}
+                  <span data-testid={`team-seat-${m.accountKey}-state`}>{stateText(m)}</span>{' · '}
+                  <span data-testid={`team-seat-${m.accountKey}-mechanism`}>{mechanismText(m.mechanism)}</span>
                   {' · expires '}{day(m.expiresAt)}{m.evidenceRef ? ` · ref ${m.evidenceRef}` : ''}
                   {canAttest && (
                     <div className="mt-1 flex flex-wrap items-center gap-2">
-                      <input aria-label="Evidence reference" placeholder="Evidence reference" value={ref[m.memberId] ?? ''}
-                        data-testid={`team-seat-${m.memberId}-ref`} onChange={(e) => setRef((x) => ({ ...x, [m.memberId]: e.target.value }))} />
+                      <input aria-label="Evidence reference" placeholder="Evidence reference" value={ref[m.accountKey] ?? ''}
+                        data-testid={`team-seat-${m.accountKey}-ref`} onChange={(e) => setRef((x) => ({ ...x, [m.accountKey]: e.target.value }))} />
                       <input aria-label="Days" type="number" min={1} max={data.defaults.maxTermDays} placeholder={String(data.defaults.termDays)}
-                        value={days[m.memberId] ?? ''} onChange={(e) => setDays((x) => ({ ...x, [m.memberId]: e.target.value }))} style={{ width: 80 }} />
+                        value={days[m.accountKey] ?? ''} onChange={(e) => setDays((x) => ({ ...x, [m.accountKey]: e.target.value }))} style={{ width: 80 }} />
                       <label>
                         Seat paid through (UTC){' '}
-                        <input aria-label="Seat paid through (UTC)" type="date" min={todayUtc()} value={paid[m.memberId] ?? ''} data-testid={`team-seat-${m.memberId}-paid-through`}
-                          onChange={(e) => setPaid((x) => ({ ...x, [m.memberId]: e.target.value }))} />
+                        <input aria-label="Seat paid through (UTC)" type="date" min={todayUtc()} value={paid[m.accountKey] ?? ''} data-testid={`team-seat-${m.accountKey}-paid-through`}
+                          onChange={(e) => setPaid((x) => ({ ...x, [m.accountKey]: e.target.value }))} />
                       </label>
                       <label>
-                        <input type="checkbox" checked={confirmed[m.memberId] === true} data-testid={`team-seat-${m.memberId}-confirm`}
-                          onChange={(e) => setConfirmed((x) => ({ ...x, [m.memberId]: e.target.checked }))} />{' '}
+                        <input type="checkbox" checked={confirmed[m.accountKey] === true} data-testid={`team-seat-${m.accountKey}-confirm`}
+                          onChange={(e) => setConfirmed((x) => ({ ...x, [m.accountKey]: e.target.checked }))} />{' '}
                         I confirm the wording above
                       </label>
-                      <button type="button" disabled={!ready} data-testid={`team-seat-${m.memberId}-attest`} onClick={() => attest(m, data)}>
+                      <button type="button" disabled={!ready} data-testid={`team-seat-${m.accountKey}-attest`} onClick={() => attest(m, data)}>
                         {m.state === 'unverified' ? 'Attest' : 'Renew'}
                       </button>
                     </div>
                   )}
                   {m.state !== 'unverified' && m.state !== 'unreadable' && (
-                    <button type="button" className="ml-2" disabled={busy === m.memberId} data-testid={`team-seat-${m.memberId}-revoke`}
-                      onClick={() => send(m.memberId, { action: 'revoke' })}>Revoke</button>
+                    <button type="button" className="ml-2" disabled={busy === m.accountKey} data-testid={`team-seat-${m.accountKey}-revoke`}
+                      onClick={() => send(m.accountKey, { action: 'revoke' })}>Revoke</button>
                   )}
                 </li>
               );

@@ -13,12 +13,17 @@
  * database's 080 functions). Every outcome is said as it is; a LOST answer is "couldn't be confirmed - reload to check",
  * never done and never not done. A failed read is "couldn't load", never "none". The managed-browser (server sign-in)
  * invitation is not offered here.
+ * Walk gap 4 (CT 2026-12-12): an account is its opaque key + a last-4 label - the member id never reaches this panel; a
+ * grant is created by key and revoked by its grant id.
  */
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { apiFetch } from '@/lib/apiFetch';
 
-type Invitation = { id: string; invitee_user_id: string; transport: string; expires_at: string; state: 'open' | 'expired' | 'redeemed' | 'revoked'; redeemed_member_id: string | null };
-type Grant = { id: string; member_id: string; grantee_user_id: string; state: 'consented' | 'pending_consent' | 'revoked'; usable: boolean | null };
+type AccountRef = { accountKey: string; label: string };
+type Invitation = { id: string; invitee_user_id: string; transport: string; expires_at: string; state: 'open' | 'expired' | 'redeemed' | 'revoked'; redeemed_account: AccountRef | null };
+type Grant = { id: string; accountKey: string | null; label: string; grantee_user_id: string; state: 'consented' | 'pending_consent' | 'revoked'; usable: boolean | null };
+const isAccountRef = (a: unknown): a is AccountRef => !!a && typeof a === 'object'
+  && typeof (a as AccountRef).accountKey === 'string' && typeof (a as AccountRef).label === 'string';
 type User = { userId: string; name: string };
 type Load<T> = { s: 'loading' } | { s: 'ok'; v: T } | { s: 'error' };
 
@@ -32,6 +37,8 @@ const REFUSAL_TEXT: Record<string, string> = {
   GRANT_EXISTS: 'This member already has access to this account. Revoke that access first to grant it again.',
   GRANTEE_NOT_MEMBER: 'This person is not an active member of your company.',
   MEMBER_NOT_OWNED: 'Your company does not hold this LinkedIn account (any more).',
+  ACCOUNT_KEY_REQUIRED: 'That account could not be identified. Reload the page and choose it again.',
+  GRANT_NOT_FOUND: 'That access is not on record for your company (any more). Reload the page to see the current list.',
   COMPANY_ADMIN_REQUIRED: 'Only a Company Admin can do this.',
   RATE_LIMITED: 'Too many changes in a short time. Wait a minute and try again.',
   EXPIRY_INVALID: 'The invitation lifetime is outside the range Omnivyra allows.',
@@ -92,7 +99,7 @@ export default function AccountAccessPanel({ companyId, isCompanyAdmin }: { comp
   const q = `?companyId=${encodeURIComponent(companyId)}`;
   const [invites, setInvites] = useState<Load<Invitation[]>>({ s: 'loading' });
   const [limits, setLimits] = useState<{ defaultHours: number; maxHours: number } | null>(null);
-  const [grants, setGrants] = useState<Load<{ grants: Grant[]; accounts: string[] }>>({ s: 'loading' });
+  const [grants, setGrants] = useState<Load<{ grants: Grant[]; accounts: AccountRef[] }>>({ s: 'loading' });
   const [users, setUsers] = useState<Load<User[]>>({ s: 'loading' });
   const [outcome, setOutcome] = useState<WriteOutcome | null>(null);
   const [inviteUser, setInviteUser] = useState('');
@@ -110,7 +117,7 @@ export default function AccountAccessPanel({ companyId, isCompanyAdmin }: { comp
     const l = (i?.limits ?? null) as { defaultHours?: unknown; maxHours?: unknown } | null;
     setLimits(l && positiveInt(l.defaultHours) && positiveInt(l.maxHours) ? { defaultHours: l.defaultHours, maxHours: l.maxHours } : null);
     setGrants(g && Array.isArray(g.grants) && Array.isArray(g.accounts)
-      ? { s: 'ok', v: { grants: g.grants as Grant[], accounts: (g.accounts as unknown[]).filter((a): a is string => typeof a === 'string') } }
+      ? { s: 'ok', v: { grants: g.grants as Grant[], accounts: (g.accounts as unknown[]).filter(isAccountRef) } }
       : { s: 'error' });
     setUsers(u && Array.isArray(u.users)
       ? { s: 'ok', v: (u.users as Array<Record<string, unknown>>)
@@ -196,7 +203,7 @@ export default function AccountAccessPanel({ companyId, isCompanyAdmin }: { comp
             <select aria-label="Account" data-testid="sn-access-grant-account" value={grantAccount} onChange={(e) => setGrantAccount(e.target.value)}
               className="rounded-lg border border-gray-300 px-2 py-1 text-xs">
               <option value="">Choose an account…</option>
-              {grants.v.accounts.map((a) => <option key={a} value={a}>{a}</option>)}
+              {grants.v.accounts.map((a) => <option key={a.accountKey} value={a.accountKey}>{a.label}</option>)}
             </select>
             <select aria-label="Member" data-testid="sn-access-grant-user" value={grantUser} onChange={(e) => setGrantUser(e.target.value)}
               className="rounded-lg border border-gray-300 px-2 py-1 text-xs">
@@ -204,7 +211,7 @@ export default function AccountAccessPanel({ companyId, isCompanyAdmin }: { comp
               {users.v.map((u) => <option key={u.userId} value={u.userId}>{u.name}</option>)}
             </select>
             <button type="button" data-testid="sn-access-grant" disabled={working || !grantUser || !grantAccount}
-              onClick={() => { void run(`/api/salesnav/admin/grants${q}`, { memberId: grantAccount, granteeUserId: grantUser }, "Access granted. It becomes usable when the account's owner consents."); }}
+              onClick={() => { void run(`/api/salesnav/admin/grants${q}`, { accountKey: grantAccount, granteeUserId: grantUser }, "Access granted. It becomes usable when the account's owner consents."); }}
               className="rounded-lg border border-gray-300 px-3 py-1 text-xs font-medium text-gray-800 hover:bg-gray-50 disabled:opacity-50">Grant</button>
           </div>
         )}
@@ -213,12 +220,12 @@ export default function AccountAccessPanel({ companyId, isCompanyAdmin }: { comp
           <ul className="space-y-1">
             {grants.v.grants.map((g) => (
               <li key={g.id} className="flex flex-wrap items-center gap-3 text-xs" data-testid="sn-access-grant-row" data-state={g.state}>
-                <code className="text-gray-800">{g.member_id}</code>
+                <span className="text-gray-800">{g.label}</span>
                 <span className="text-gray-800">{nameOf(g.grantee_user_id)}</span>
                 <span className="text-gray-600" data-testid="sn-access-grant-state">{grantStateText(g)}</span>
                 {g.state !== 'revoked' && (
                   <button type="button" data-testid="sn-access-grant-revoke" disabled={working}
-                    onClick={() => { void run(`/api/salesnav/admin/grants/revoke${q}`, { memberId: g.member_id, grantId: g.id }, 'Access revoked.'); }}
+                    onClick={() => { void run(`/api/salesnav/admin/grants/revoke${q}`, { grantId: g.id }, 'Access revoked.'); }}
                     className="rounded-lg border border-red-300 px-2 py-0.5 text-xs text-red-700 hover:bg-red-50 disabled:opacity-50">Revoke</button>
                 )}
               </li>

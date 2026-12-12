@@ -3,7 +3,7 @@
  * COMPANY ADMIN seat-attestation route. Company admins only, for their OWN company:
  *
  *   GET  /api/salesnav/seat-attestation?companyId=<uuid>
- *        -> { members: [{ memberId, state, mechanism, verifiedAt, expiresAt, evidenceRef, dailyAllocation, suspended,
+ *        -> { members: [{ accountKey, label, state, mechanism, verifiedAt, expiresAt, evidenceRef, dailyAllocation, suspended,
  *                         currency? }],   (G F1 on §3: on a verified seat - 'current' | 'agreement_lapsed' |
  *                         'wording_changed' | 'unreadable', the run gate's own seat-evidence adapter asked now)
  *             agreement: { accepted, state, agreementVersion },          (TPIG's decision for Sales Navigator, now)
@@ -11,11 +11,11 @@
  *             attestationTextUnavailable: <reason> while no approved seat_attestation section exists)
  *             defaults: { termDays: 365, maxTermDays: 400 } }
  *   POST /api/salesnav/seat-attestation?companyId=<uuid>
- *        { memberId, action: 'attest' | 'renew', evidenceRef, consentTextVersion, consentTextHash, paidThrough, termDays? }
+ *        { accountKey, action: 'attest' | 'renew', evidenceRef, consentTextVersion, consentTextHash, paidThrough, termDays? }
  *          (paidThrough: REQUIRED, a real UTC calendar day YYYY-MM-DD, today or later; the attestation never outlasts it)
- *        { memberId, action: 'revoke' }
+ *        { accountKey, action: 'revoke' }
  *        -> { ok: true, attestation?: { expiresAt, bindingLimit: 'term' | 'paid_through', paidThrough }, eligibility }
- *           |  { error }  (403 FORBIDDEN, 400 INVALID / CONSENT_TEXT_MISMATCH, 404 NOT_OWNED,
+ *           |  { error }  (403 FORBIDDEN, 400 INVALID / CONSENT_TEXT_MISMATCH / ACCOUNT_KEY_REQUIRED, 404 NOT_OWNED,
  *           409 NO_RECORD / AGREEMENT_NOT_ACCEPTED / ATTESTATION_TEXT_UNAVAILABLE / SUPER_ADMIN_REVOKED /
  *           EVIDENCE_HISTORY_FULL, 422 NEW_EVIDENCE_REQUIRED, 503 UNREADABLE / WRITE_FAILED / EVIDENCE_NOT_RECORDED)
  *
@@ -24,6 +24,11 @@
  *   2. resolveAllowanceActor (G-2): the caller's role IN THAT COMPANY is COMPANY_ADMIN (a member, a Super Admin, a
  *      synthetic principal -> 403). A role anywhere in the request is ignored.
  * A Super Admin records evidence on its own route (/api/super-admin/salesnav-seat-evidence), never here.
+ *
+ * Walk gap 4 (CT 2026-12-12): THE LINKEDIN MEMBER ID NEVER LEAVES THE SERVER on this Company Admin surface - an account is
+ * its opaque per-company accountKey + a last-4 label (services/salesNav/accountKey.ts, the allocation route's scheme). A
+ * write maps the key back over THIS company's own accounts (unknown -> 404 NOT_OWNED); a raw memberId, or no / a malformed
+ * key, is 400 ACCOUNT_KEY_REQUIRED, nothing read or written.
  */
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { requireTenantAccess } from '../../security/TenantGuard';
@@ -33,7 +38,7 @@ import {
   attestSeat, DEFAULT_SEAT_ATTESTATION_DAYS, listSeatEligibility, MAX_SEAT_EVIDENCE_DAYS, readMemberSubscriptionEligibility,
   revokeSeatEvidence, SALESNAV_TPIG_PROVIDER, type DecideAgreement,
 } from '../../services/salesNav/allowancePolicy';
-import { canonicalMemberId } from '../../services/salesNav/contract';
+import { accountRefFor, isAccountKey, memberForAccountKey } from '../../services/salesNav/accountKey';
 import { seatAttestationText } from '../../services/salesNav/seatAttestationText';
 import { seatEvidenceSubscriptionPort } from '../../services/salesNav/seatEvidence';
 import type { MemberSubscriptionEligibilityPort } from '../../services/salesNav/accountEligibilityGate';
@@ -92,11 +97,13 @@ export async function seatAttestationHandler(req: NextApiRequest, res: NextApiRe
     // attestation shows "Lapsed, renew" and never a plain "Attested"
     const port = deps.subscription ?? seatEvidenceSubscriptionPort(store, undefined, decideAgreement, deps.catalogue);
     const members = [];
-    for (const m of listed) {
-      if (m.state !== 'verified') { members.push(m); continue; }
+    for (const { memberId, ...m } of listed) {
+      // walk gap 4: the account by key + label - the member id stays here
+      const row = { ...accountRefFor(companyId, memberId), ...m };
+      if (m.state !== 'verified') { members.push(row); continue; }
       let a: unknown;
-      try { a = await port.readMemberSubscriptionEligibility(companyId, m.memberId); } catch { a = null; }
-      members.push({ ...m, currency: currencyOf(a) });
+      try { a = await port.readMemberSubscriptionEligibility(companyId, memberId); } catch { a = null; }
+      members.push({ ...row, currency: currencyOf(a) });
     }
     let agreement: { accepted: boolean; state: string; agreementVersion: string | null };
     try {
@@ -114,8 +121,13 @@ export async function seatAttestationHandler(req: NextApiRequest, res: NextApiRe
   }
 
   const body = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<string, unknown>;
-  const memberId = canonicalMemberId(body.memberId);
-  if (!memberId) return res.status(400).json({ error: 'INVALID_MEMBER' });
+  // walk gap 4: the account by its opaque key, mapped back over THIS company's own accounts; never a raw member id
+  if (body.memberId !== undefined || !isAccountKey(body.accountKey)) return res.status(400).json({ error: 'ACCOUNT_KEY_REQUIRED' });
+  let owned;
+  try { owned = await listSeatEligibility(companyId, store); } catch { owned = 'unreadable' as const; }
+  if (owned === 'unreadable') return res.status(503).json({ error: 'UNREADABLE' });
+  const memberId = memberForAccountKey(companyId, body.accountKey, owned.map((m) => m.memberId));
+  if (!memberId) return res.status(404).json({ error: 'NOT_OWNED' });
   let r;
   if (body.action === 'attest' || body.action === 'renew') {
     r = await attestSeat(actor, {

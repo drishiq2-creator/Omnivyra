@@ -6,6 +6,7 @@ import { recordAuditEvent } from '../../services/auditEventService';
 import { answerKind } from '../../services/salesNav/store';
 import { canonicalMemberId, type SalesNavGateDecision } from '../../services/salesNav/contract';
 import { salesNavAgreementOutcome } from '../../services/salesNav/gate';
+import { accountRefFor, isAccountKey, memberForAccountKey } from '../../services/salesNav/accountKey';
 import { resolveAuditCompany } from '../../services/salesNav/memberCooldown';
 import { checkRateLimit, type RateLimitConfig } from '../../../lib/auth/rateLimit';
 
@@ -27,12 +28,18 @@ import { checkRateLimit, type RateLimitConfig } from '../../../lib/auth/rateLimi
  *                                                      called for consented unrevoked grants only (at most
  *                                                      USABLE_CHECK_LIMIT, USABLE_CONCURRENCY at a time; a
  *                                                      non-answer -> null = unknown); plus
- *                                                      `accounts`: the member ids this company holds (073 owner rows)
- *   POST /api/salesnav/admin/grants?companyId=        { memberId, granteeUserId } -> create_salesnav_usage_grant; the
- *                                                      granter is the signed-in admin
- *   POST /api/salesnav/admin/grants/revoke            { memberId, grantId } -> revoke_salesnav_usage_grants with
+ *                                                      `accounts`: the accounts this company holds (073 owner rows)
+ *   POST /api/salesnav/admin/grants?companyId=        { accountKey, granteeUserId } -> (CT grant parity: the company's
+ *                                                      accepted SN agreement first, as for an invitation) ->
+ *                                                      create_salesnav_usage_grant; the granter is the signed-in admin
+ *   POST /api/salesnav/admin/grants/revoke            { grantId } -> the grant row's own account (THIS company; none ->
+ *                                                      404 GRANT_NOT_FOUND) -> revoke_salesnav_usage_grants with
  *                                                      p_grant_id given and p_owner_user_id NULL (exactly that grant),
  *                                                      reason admin_revoked (fixed); a grant id is REQUIRED
+ *
+ * Walk gap 4 (CT 2026-12-12): THE LINKEDIN MEMBER ID NEVER LEAVES THE SERVER on these Company Admin routes. Every account
+ * in an answer is { accountKey, label } (services/salesNav/accountKey.ts); a grant names its account by key; a raw
+ * memberId in a request is 400 ACCOUNT_KEY_REQUIRED. The 080 functions and the audit rows (server side) keep the id.
  *
  * Every route: requireTenantAccess with NO platform-admin bypass (invoked directly, ROUTE-AUTH-001), then the Company
  * Admin role; writes are rate-limited per (company, caller). Actor ids are ALWAYS the signed-in user, never request input.
@@ -47,6 +54,14 @@ export const ACCESS_LIST_LIMIT = 200;
 export const USABLE_CHECK_LIMIT = 50;
 /** G Q7: at most this many usable() checks in flight at once (the list keeps the read's order). */
 export const USABLE_CONCURRENCY = 5;
+/** Walk gap 4: how many owned accounts a grant's key is mapped over (far above any real company). */
+export const OWNED_LOOKUP_LIMIT = 5000;
+
+/** Walk gap 4: an account for an answer - key + label, never the member id. */
+const accountOf = (org: string, raw: unknown): { accountKey: string; label: string } | null => {
+  const m = canonicalMemberId(raw);
+  return m ? accountRefFor(org, m) : null;
+};
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const TRANSPORTS = new Set(['extension', 'rpa']);
@@ -153,7 +168,7 @@ export async function accountAccessInvitationsHandler(req: NextApiRequest, res: 
     if (!rows) return res.status(503).json({ error: 'STORE_UNREADABLE' });
     const invitations = rows.slice(0, ACCESS_LIST_LIMIT).map((r) => ({
       id: r.id, invitee_user_id: r.invitee_user_id, transport: r.transport, expires_at: r.expires_at,
-      state: invitationState(r, now), redeemed_member_id: r.redeemed_member_id ?? null, revoke_reason: r.revoke_reason ?? null,
+      state: invitationState(r, now), redeemed_account: accountOf(ctx.org, r.redeemed_member_id), revoke_reason: r.revoke_reason ?? null,
     }));
     // walk gap 8 (CT 2026-12-12): the lifetimes the panel shows are these, never its own
     return res.status(200).json({
@@ -267,27 +282,40 @@ export async function accountAccessGrantsHandler(req: NextApiRequest, res: NextA
     };
     await Promise.all(Array.from({ length: Math.min(USABLE_CONCURRENCY, toCheck.length) }, worker));
     const grants = listed.map(({ r, state }) => ({
-      id: r.id, member_id: r.member_id, grantee_user_id: r.grantee_user_id, granted_at: r.granted_at,
+      id: r.id, ...(accountOf(ctx.org, r.member_id) ?? { accountKey: null, label: 'A LinkedIn account' }),
+      grantee_user_id: r.grantee_user_id, granted_at: r.granted_at,
       owner_user_id: r.owner_user_id ?? null, state,
       usable: state === 'consented' ? (usableOf.has(r) ? usableOf.get(r)! : null) : false,
       revoke_reason: r.revoke_reason ?? null,
     }));
-    // the accounts THIS company holds (the 073 owner rows: member ids only), for the grant form; a failed read is never
+    // the accounts THIS company holds (the 073 owner rows, as key + label), for the grant form; a failed read is never
     // "no accounts"
     const owned = await readRows(() => table('salesnav_member_owner').select('member_id')
       .eq('organization_id', ctx.org).order('member_id', { ascending: true }).limit(ACCESS_LIST_LIMIT + 1));
     if (!owned) return res.status(503).json({ error: 'STORE_UNREADABLE' });
-    const accounts = owned.slice(0, ACCESS_LIST_LIMIT).map((r) => canonicalMemberId(r.member_id)).filter((m): m is string => !!m);
+    const accounts = owned.slice(0, ACCESS_LIST_LIMIT).map((r) => accountOf(ctx.org, r.member_id)).filter((a): a is { accountKey: string; label: string } => !!a);
     return res.status(200).json({
       grants, accounts,
       ...(rows.length > ACCESS_LIST_LIMIT ? { truncated: true } : {}),
       ...(owned.length > ACCESS_LIST_LIMIT ? { accounts_truncated: true } : {}),
     });
   }
-  const member = canonicalMemberId(ctx.body.memberId);
-  if (!member) return res.status(400).json({ error: 'MEMBER_ID_INVALID' });
+  // walk gap 4: the account by its opaque key; never a raw member id
+  if (ctx.body.memberId !== undefined || !isAccountKey(ctx.body.accountKey)) return res.status(400).json({ error: 'ACCOUNT_KEY_REQUIRED' });
   const grantee = ctx.body.granteeUserId;
   if (typeof grantee !== 'string' || !UUID.test(grantee)) return res.status(400).json({ error: 'USER_ID_INVALID' });
+  // CT grant parity (2026-12-12): a usage grant adds an account's use, so it needs the company's accepted SN agreement -
+  // the invitation's own check and codes, before any write
+  const agreement = await salesNavAgreementOutcome(ctx.org, deps.agreement);
+  if (agreement === 'unreadable') return res.status(503).json({ error: 'AGREEMENT_UNREADABLE' });
+  if (agreement === 'required') return res.status(409).json({ error: 'AGREEMENT_REQUIRED' });
+  if (agreement === 'unavailable') return res.status(409).json({ error: 'AGREEMENT_UNAVAILABLE' });
+  const table = deps.table ?? ownedDbTable;
+  const ownedRows = await readRows(() => table('salesnav_member_owner').select('member_id')
+    .eq('organization_id', ctx.org).order('member_id', { ascending: true }).limit(OWNED_LOOKUP_LIMIT));
+  if (!ownedRows) return res.status(503).json({ error: 'STORE_UNREADABLE' });
+  const member = memberForAccountKey(ctx.org, ctx.body.accountKey, ownedRows.map((o) => o.member_id));
+  if (!member) return res.status(404).json({ error: 'MEMBER_NOT_OWNED' });
   const r = await callRpc(ctx, 'create_salesnav_usage_grant', { p_organization_id: ctx.org, p_member_id: member, p_grantee_user_id: grantee, p_granted_by: ctx.caller });
   const meta = { member_id: member, grantee_user_id: grantee };
   const kind = answerKind(r);
@@ -315,10 +343,16 @@ export async function accountAccessGrantsHandler(req: NextApiRequest, res: NextA
 export async function accountAccessGrantRevokeHandler(req: NextApiRequest, res: NextApiResponse, deps: AccountAccessDeps = {}) {
   const ctx = await admit(req, res, deps, ['POST']);
   if (!ctx) return;
-  const member = canonicalMemberId(ctx.body.memberId);
-  if (!member) return res.status(400).json({ error: 'MEMBER_ID_INVALID' });
+  // walk gap 4: the grant id alone - its account is the grant row's own, in THIS company; never a raw member id
+  if (ctx.body.memberId !== undefined) return res.status(400).json({ error: 'ACCOUNT_KEY_REQUIRED' });
   const grantId = ctx.body.grantId;
   if (typeof grantId !== 'string' || !UUID.test(grantId)) return res.status(400).json({ error: 'GRANT_ID_INVALID' });
+  const table = deps.table ?? ownedDbTable;
+  const grantRows = await readRows(() => table('salesnav_account_usage_grants').select('member_id')
+    .eq('organization_id', ctx.org).eq('id', grantId).limit(1));
+  if (!grantRows) return res.status(503).json({ error: 'STORE_UNREADABLE' });
+  const member = canonicalMemberId(grantRows[0]?.member_id);
+  if (!member) return res.status(404).json({ error: 'GRANT_NOT_FOUND' });
   const r = await callRpc(ctx, 'revoke_salesnav_usage_grants', {
     p_organization_id: ctx.org, p_member_id: member, p_owner_user_id: null, p_grant_id: grantId, p_actor: ctx.caller, p_reason: 'admin_revoked',
   });

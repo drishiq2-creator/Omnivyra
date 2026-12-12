@@ -19,11 +19,14 @@ const COMPANY = '11111111-2222-4333-8444-555555555555';
 const M1 = 'ACoAAApanelTest00001';
 const M2 = 'ACoAAApanelTest00002';
 const SHA = 'c'.repeat(64);
+// walk gap 4 (NAMED): the route names accounts by an opaque key + a last-4 label; the member ids above never reach the panel
+const K1 = `acct_${'1'.repeat(24)}`;
+const K2 = `acct_${'2'.repeat(24)}`;
 const json = (status: number, body: unknown) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
 const listing = (over: Record<string, unknown> = {}) => ({
   members: [
-    { memberId: M1, state: 'verified', mechanism: 'company_admin_seat_attestation', verifiedAt: '2026-12-04T10:00:00.000Z', expiresAt: '2027-12-04T10:00:00.000Z', evidenceRef: 'CA-1', dailyAllocation: null, suspended: false },
-    { memberId: M2, state: 'unverified', mechanism: null, verifiedAt: null, expiresAt: null, evidenceRef: null, dailyAllocation: null, suspended: false },
+    { accountKey: K1, label: 'LinkedIn account ending 0001', state: 'verified', mechanism: 'company_admin_seat_attestation', verifiedAt: '2026-12-04T10:00:00.000Z', expiresAt: '2027-12-04T10:00:00.000Z', evidenceRef: 'CA-1', dailyAllocation: null, suspended: false },
+    { accountKey: K2, label: 'LinkedIn account ending 0002', state: 'unverified', mechanism: null, verifiedAt: null, expiresAt: null, evidenceRef: null, dailyAllocation: null, suspended: false },
   ],
   agreement: { accepted: true, state: 'current', agreementVersion: 'v1' },
   attestationText: { version: 'sn-seat-attest-v1', text: 'PROPOSED attestation wording for the test.', sha256: SHA },
@@ -43,9 +46,9 @@ describe('the Team seats panel', () => {
   it('lists the company\'s linked accounts with state, mechanism and expiry; shows the attestation wording', async () => {
     serve(json(200, listing()));
     render(<SalesNavTeamSeatsPanel companyId={COMPANY} />);
-    expect(await screen.findByTestId(`team-seat-${M1}-state`)).toHaveTextContent(/attested/i);
-    expect(screen.getByTestId(`team-seat-${M1}-mechanism`)).toHaveTextContent(/company admin/i);
-    expect(screen.getByTestId(`team-seat-${M2}-state`)).toHaveTextContent(/not attested/i);
+    expect(await screen.findByTestId(`team-seat-${K1}-state`)).toHaveTextContent(/attested/i);
+    expect(screen.getByTestId(`team-seat-${K1}-mechanism`)).toHaveTextContent(/company admin/i);
+    expect(screen.getByTestId(`team-seat-${K2}-state`)).toHaveTextContent(/not attested/i);
     expect(screen.getByTestId('team-seats-attestation-text')).toHaveTextContent('PROPOSED attestation wording for the test.');
   });
   // SN §3 / CT D-B (NAMED): attest also needs the seat's PAID-THROUGH date, sends it, and reports which limit applied
@@ -53,16 +56,16 @@ describe('the Team seats panel', () => {
     const posted: Array<Record<string, unknown>> = [];
     serve(json(200, listing()), (b) => { posted.push(b); return json(200, { ok: true, attestation: { expiresAt: '2027-03-31T23:59:59.999Z', bindingLimit: 'paid_through', paidThrough: '2027-03-31' }, eligibility: { state: 'verified' } }); });
     render(<SalesNavTeamSeatsPanel companyId={COMPANY} />);
-    const btn = await screen.findByTestId(`team-seat-${M2}-attest`);
+    const btn = await screen.findByTestId(`team-seat-${K2}-attest`);
     expect(btn).toBeDisabled();
-    fireEvent.change(screen.getByTestId(`team-seat-${M2}-ref`), { target: { value: 'TICKET-77' } });
-    fireEvent.click(screen.getByTestId(`team-seat-${M2}-confirm`));
+    fireEvent.change(screen.getByTestId(`team-seat-${K2}-ref`), { target: { value: 'TICKET-77' } });
+    fireEvent.click(screen.getByTestId(`team-seat-${K2}-confirm`));
     expect(btn).toBeDisabled();                                                                         // no paid-through date yet
-    fireEvent.change(screen.getByTestId(`team-seat-${M2}-paid-through`), { target: { value: '2027-03-31' } });
+    fireEvent.change(screen.getByTestId(`team-seat-${K2}-paid-through`), { target: { value: '2027-03-31' } });
     expect(btn).not.toBeDisabled();
     fireEvent.click(btn);
     await waitFor(() => expect(posted).toHaveLength(1));
-    expect(posted[0]).toEqual({ action: 'attest', memberId: M2, evidenceRef: 'TICKET-77', termDays: 365, paidThrough: '2027-03-31', consentTextVersion: 'sn-seat-attest-v1', consentTextHash: SHA });
+    expect(posted[0]).toEqual({ action: 'attest', accountKey: K2, evidenceRef: 'TICKET-77', termDays: 365, paidThrough: '2027-03-31', consentTextVersion: 'sn-seat-attest-v1', consentTextHash: SHA });
     expect(await screen.findByTestId('team-seats-result')).toHaveTextContent(/paid-through date \(2027-03-31\) decided this/);
     expect(mockApiFetch.mock.calls.filter((c) => (c[1]?.method ?? 'GET') === 'GET').length).toBeGreaterThanOrEqual(2);   // re-read
   });
@@ -71,13 +74,13 @@ describe('the Team seats panel', () => {
     render(<SalesNavTeamSeatsPanel companyId={COMPANY} />);
     expect(await screen.findByTestId('team-seats-text-unavailable')).toHaveTextContent(/not approved yet, so seats cannot be attested/);
     expect(screen.queryByTestId('team-seats-attestation-text')).toBeNull();
-    expect(screen.queryByTestId(`team-seat-${M2}-attest`)).toBeNull();
+    expect(screen.queryByTestId(`team-seat-${K2}-attest`)).toBeNull();
   });
   it('the agreement is not accepted -> no attest control; it says what to do first', async () => {
     serve(json(200, listing({ agreement: { accepted: false, state: 'withdrawn', agreementVersion: null } })));
     render(<SalesNavTeamSeatsPanel companyId={COMPANY} />);
     expect(await screen.findByTestId('team-seats-agreement')).toHaveTextContent(/accept the current Sales Navigator agreement first/i);
-    expect(screen.queryByTestId(`team-seat-${M2}-attest`)).toBeNull();
+    expect(screen.queryByTestId(`team-seat-${K2}-attest`)).toBeNull();
   });
   it.each([
     ['SUPER_ADMIN_REVOKED', 409, /revoked by Omnivyra/i],
@@ -88,10 +91,10 @@ describe('the Team seats panel', () => {
   ])('a %s answer is explained', async (code, status, text) => {
     serve(json(200, listing()), () => json(status as number, { error: code }));
     render(<SalesNavTeamSeatsPanel companyId={COMPANY} />);
-    fireEvent.change(await screen.findByTestId(`team-seat-${M2}-ref`), { target: { value: 'TICKET-78' } });
-    fireEvent.change(screen.getByTestId(`team-seat-${M2}-paid-through`), { target: { value: '2027-12-31' } });
-    fireEvent.click(screen.getByTestId(`team-seat-${M2}-confirm`));
-    fireEvent.click(screen.getByTestId(`team-seat-${M2}-attest`));
+    fireEvent.change(await screen.findByTestId(`team-seat-${K2}-ref`), { target: { value: 'TICKET-78' } });
+    fireEvent.change(screen.getByTestId(`team-seat-${K2}-paid-through`), { target: { value: '2027-12-31' } });
+    fireEvent.click(screen.getByTestId(`team-seat-${K2}-confirm`));
+    fireEvent.click(screen.getByTestId(`team-seat-${K2}-attest`));
     expect(await screen.findByTestId('team-seats-error')).toHaveTextContent(text);
   });
   // G F1 on §3: an attested seat that no longer COUNTS says so and offers Renew (never a plain "Attested")
@@ -104,21 +107,21 @@ describe('the Team seats panel', () => {
     (l.members[0] as Record<string, unknown>).currency = currency;
     serve(json(200, l));
     render(<SalesNavTeamSeatsPanel companyId={COMPANY} />);
-    expect(await screen.findByTestId(`team-seat-${M1}-state`)).toHaveTextContent(text);
-    expect(screen.getByTestId(`team-seat-${M1}-attest`)).toHaveTextContent('Renew');
+    expect(await screen.findByTestId(`team-seat-${K1}-state`)).toHaveTextContent(text);
+    expect(screen.getByTestId(`team-seat-${K1}-attest`)).toHaveTextContent('Renew');
   });
   it('CONTROL: currency current -> "Attested"', async () => {
     const l = listing();
     (l.members[0] as Record<string, unknown>).currency = 'current';
     serve(json(200, l));
     render(<SalesNavTeamSeatsPanel companyId={COMPANY} />);
-    expect(await screen.findByTestId(`team-seat-${M1}-state`)).toHaveTextContent(/^Attested$/);
+    expect(await screen.findByTestId(`team-seat-${K1}-state`)).toHaveTextContent(/^Attested$/);
   });
   // G F6 on §3: the paid-through date is a UTC calendar day - labelled so, and no earlier than today (UTC)
   it('the paid-through input is labelled UTC and cannot pick a day before today (UTC)', async () => {
     serve(json(200, listing()));
     render(<SalesNavTeamSeatsPanel companyId={COMPANY} />);
-    const input = await screen.findByTestId(`team-seat-${M2}-paid-through`);
+    const input = await screen.findByTestId(`team-seat-${K2}-paid-through`);
     expect(input).toHaveAttribute('min', new Date().toISOString().slice(0, 10));
     expect(screen.getAllByText(/Seat paid through \(UTC\)/).length).toBeGreaterThan(0);
   });
@@ -126,8 +129,19 @@ describe('the Team seats panel', () => {
     const posted: Array<Record<string, unknown>> = [];
     serve(json(200, listing()), (b) => { posted.push(b); return json(200, { ok: true, eligibility: { state: 'unverified' } }); });
     render(<SalesNavTeamSeatsPanel companyId={COMPANY} />);
-    fireEvent.click(await screen.findByTestId(`team-seat-${M1}-revoke`));
-    await waitFor(() => expect(posted).toEqual([{ action: 'revoke', memberId: M1 }]));
+    fireEvent.click(await screen.findByTestId(`team-seat-${K1}-revoke`));
+    await waitFor(() => expect(posted).toEqual([{ action: 'revoke', accountKey: K1 }]));
+  });
+  it('walk gap 4: each account shows its label; no member id is rendered or sent (text, attributes, request bodies)', async () => {
+    const posted: Array<Record<string, unknown>> = [];
+    serve(json(200, listing()), (b) => { posted.push(b); return json(200, { ok: true, eligibility: { state: 'unverified' } }); });
+    const { container } = render(<SalesNavTeamSeatsPanel companyId={COMPANY} />);
+    expect(await screen.findByText('LinkedIn account ending 0001')).toBeInTheDocument();
+    expect(screen.getByText('LinkedIn account ending 0002')).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId(`team-seat-${K1}-revoke`));
+    await waitFor(() => expect(posted).toHaveLength(1));
+    expect(container.innerHTML).not.toMatch(/ACoA/);
+    expect(JSON.stringify(posted)).not.toMatch(/ACoA|memberId/);
   });
   it('a failed read is said, never shown as "no accounts"', async () => {
     serve(json(503, { error: 'UNREADABLE' }));

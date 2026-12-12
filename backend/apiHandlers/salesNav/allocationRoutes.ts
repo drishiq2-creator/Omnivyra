@@ -30,7 +30,6 @@
  * overrides the legal stop, TPIG or provider authorisation (decided elsewhere, first).
  * The numbers shown come from the database's own computation (050 salesnav_allowance_status), never a default.
  */
-import { createHash } from 'crypto';
 import type { NextApiRequest, NextApiResponse } from 'next';
 import { requireTenantAccess } from '../../security/TenantGuard';
 import { resolveAllowanceActor, type AllowanceActorDeps } from '../../services/salesNav/allowanceActor';
@@ -38,6 +37,7 @@ import {
   listSeatEligibility, readCentralPolicy, readCompanyEntitlement, setAccountAllocation, setAccountSuspended,
 } from '../../services/salesNav/allowancePolicy';
 import { canonicalMemberId } from '../../services/salesNav/contract';
+import { accountKeyFor, accountLabelFor } from '../../services/salesNav/accountKey';
 import { type SalesNavStoreDeps } from '../../services/salesNav/store';
 import { ALLOWANCE_CURRENCY_LAPSED, ALLOWANCE_NEWER_ACCEPTANCE_LIVE, ALLOWANCE_WORDING_CHANGED, allowanceForDisplay } from '../../services/salesNav/allowanceDisplay';
 import type { MemberSubscriptionEligibilityPort } from '../../services/salesNav/accountEligibilityGate';
@@ -80,11 +80,9 @@ async function readOwners(org: string, store: SalesNavStoreDeps): Promise<Array<
   } catch { return null; }
 }
 
-/** G review Q2: the opaque, per-company account key (never the LinkedIn member id). */
-export function accountKeyFor(companyId: string, memberId: string): string {
-  return `acct_${createHash('sha256').update(`salesnav-account:${companyId}:${memberId}`, 'utf8').digest('hex').slice(0, 24)}`;
-}
-const labelFor = (memberId: string) => `LinkedIn account ending ${memberId.slice(-4)}`;
+/** G review Q2: the opaque, per-company account key (never the LinkedIn member id) - services/salesNav/accountKey.ts. */
+export { accountKeyFor };
+const labelFor = accountLabelFor;
 
 async function readAll(org: string, store: SalesNavStoreDeps, subscription?: MemberSubscriptionEligibilityPort) {
   const members = await listSeatEligibility(org, store);

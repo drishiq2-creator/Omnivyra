@@ -18,6 +18,9 @@ const { default: AccountAccessPanel, UNKNOWN_TEXT, writeOutcomeOf, grantStateTex
 const COMPANY = '11111111-2222-4333-8444-555555555555';
 const EMP = '00000000-0000-4000-8000-0000000000a2';
 const M = 'ACoAAAaccessMember0001';
+// walk gap 4 (NAMED): the routes name an account by an opaque key + a last-4 label - never M
+const KM = `acct_${'a'.repeat(24)}`;
+const LABEL = 'LinkedIn account ending 0001';
 const q = `?companyId=${COMPANY}`;
 const json = (status: number, body: unknown) => ({ ok: status >= 200 && status < 300, status, json: async () => body });
 const INV_URL = `/api/salesnav/admin/invitations${q}`;
@@ -30,8 +33,8 @@ type Handler = () => Promise<unknown>;
 function serve(over: Partial<Record<'inv' | 'grants' | 'users' | 'invPost' | 'invRevoke' | 'grantPost' | 'grantRevoke', Handler>> = {}) {
   mockApiFetch.mockImplementation(async (url: string, init?: { method?: string }) => {
     const m = init?.method ?? 'GET';
-    if (url === INV_URL && m === 'GET') return (over.inv ?? (async () => json(200, { invitations: [{ id: 'i1', invitee_user_id: EMP, transport: 'extension', expires_at: 'x', state: 'open', redeemed_member_id: null }] })))();
-    if (url === GRANTS_URL && m === 'GET') return (over.grants ?? (async () => json(200, { grants: [{ id: 'g1', member_id: M, grantee_user_id: EMP, state: 'consented', usable: true }], accounts: [M] })))();
+    if (url === INV_URL && m === 'GET') return (over.inv ?? (async () => json(200, { invitations: [{ id: 'i1', invitee_user_id: EMP, transport: 'extension', expires_at: 'x', state: 'open', redeemed_account: null }] })))();
+    if (url === GRANTS_URL && m === 'GET') return (over.grants ?? (async () => json(200, { grants: [{ id: 'g1', accountKey: KM, label: LABEL, grantee_user_id: EMP, state: 'consented', usable: true }], accounts: [{ accountKey: KM, label: LABEL }] })))();
     if (url === USERS_URL && m === 'GET') return (over.users ?? (async () => json(200, { users: [{ user_id: EMP, name: 'Emp One', status: 'active' }] })))();
     if (url === INV_URL && m === 'POST') return (over.invPost ?? (async () => json(200, { outcome: 'created', invitation_id: 'i2' })))();
     if (url === INV_REVOKE_URL && m === 'POST') return (over.invRevoke ?? (async () => json(200, { revoked: 1 })))();
@@ -106,15 +109,31 @@ describe('AccountAccessPanel', () => {
   it('grant: account + member posted; revoke posts exactly that grant id', async () => {
     serve();
     render(<AccountAccessPanel companyId={COMPANY} isCompanyAdmin />);
-    fireEvent.change(await screen.findByTestId('sn-access-grant-account'), { target: { value: M } });
+    fireEvent.change(await screen.findByTestId('sn-access-grant-account'), { target: { value: KM } });
     fireEvent.change(screen.getByTestId('sn-access-grant-user'), { target: { value: EMP } });
     fireEvent.click(screen.getByTestId('sn-access-grant'));
     await waitFor(() => expect(posts(GRANTS_URL)).toHaveLength(1));
-    expect(JSON.parse(posts(GRANTS_URL)[0][1].body)).toEqual({ memberId: M, granteeUserId: EMP });
+    expect(JSON.parse(posts(GRANTS_URL)[0][1].body)).toEqual({ accountKey: KM, granteeUserId: EMP });
     await waitFor(() => expect(screen.getByTestId('sn-access-outcome')).toHaveAttribute('data-kind', 'done'));
     fireEvent.click(await screen.findByTestId('sn-access-grant-revoke'));
     await waitFor(() => expect(posts(GRANT_REVOKE_URL)).toHaveLength(1));
-    expect(JSON.parse(posts(GRANT_REVOKE_URL)[0][1].body)).toEqual({ memberId: M, grantId: 'g1' });
+    expect(JSON.parse(posts(GRANT_REVOKE_URL)[0][1].body)).toEqual({ grantId: 'g1' });
+  });
+  it('walk gap 4: the account shows as its label (option text and grant row); no member id is rendered or sent', async () => {
+    serve();
+    const { container } = render(<AccountAccessPanel companyId={COMPANY} isCompanyAdmin />);
+    const select = await screen.findByTestId('sn-access-grant-account');
+    expect(Array.from((select as HTMLSelectElement).options).map((o) => [o.value, o.textContent])).toContainEqual([KM, LABEL]);
+    expect(screen.getByTestId('sn-access-grant-row')).toHaveTextContent(LABEL);
+    fireEvent.change(select, { target: { value: KM } });
+    fireEvent.change(screen.getByTestId('sn-access-grant-user'), { target: { value: EMP } });
+    fireEvent.click(screen.getByTestId('sn-access-grant'));
+    await waitFor(() => expect(posts(GRANTS_URL)).toHaveLength(1));
+    fireEvent.click(await screen.findByTestId('sn-access-grant-revoke'));
+    await waitFor(() => expect(posts(GRANT_REVOKE_URL)).toHaveLength(1));
+    expect(container.innerHTML).not.toContain(M);
+    expect(container.innerHTML).not.toMatch(/ACoA/);
+    expect(mockApiFetch.mock.calls.map((c) => String(c[1]?.body ?? '')).join(' ')).not.toMatch(/ACoA|memberId/);
   });
 
   it('a failed read is "couldn\'t load", never "none" (CONTROL: an empty answer says none)', async () => {
@@ -133,7 +152,7 @@ describe('AccountAccessPanel', () => {
   });
 
   it('G F2: an EXPIRED invitation still holds the slot, so it offers Revoke too; redeemed / revoked do not', async () => {
-    const inv = (id: string, state: string) => ({ id, invitee_user_id: EMP, transport: 'extension', expires_at: 'x', state, redeemed_member_id: null });
+    const inv = (id: string, state: string) => ({ id, invitee_user_id: EMP, transport: 'extension', expires_at: 'x', state, redeemed_account: null });
     serve({ inv: async () => json(200, { invitations: [inv('e1', 'expired'), inv('r1', 'redeemed'), inv('v1', 'revoked'), inv('o1', 'open')] }) });
     render(<AccountAccessPanel companyId={COMPANY} isCompanyAdmin />);
     const rows = await screen.findAllByTestId('sn-access-invitation');

@@ -11,6 +11,7 @@ import {
   accountAccessGrantRevokeHandler, accountAccessGrantsHandler, accountAccessInvitationRevokeHandler,
   accountAccessInvitationsHandler, INVITATION_DEFAULT_HOURS, USABLE_CHECK_LIMIT, USABLE_CONCURRENCY, type AccountAccessDeps,
 } from '../../apiHandlers/salesNav/accountAccessAdmin';
+import { accountKeyFor } from '../../apiHandlers/salesNav/allocationRoutes';
 
 type Row = Record<string, any>;
 const ORG = '00000000-0000-4000-8000-0000000000c1';
@@ -20,6 +21,8 @@ const EMP = '00000000-0000-4000-8000-0000000000a2';
 const OUTSIDER = '00000000-0000-4000-8000-0000000000a9';
 const M = 'ACoAAAaccessMember0001';
 const M_B = 'ACoAAAaccessMemberB001';
+// walk gap 4 (CT 2026-12-12, NAMED): the routes name an account by its opaque per-company key; ids never cross them
+const KM = accountKeyFor(ORG, M);
 const NOW = Date.parse('2026-12-10T12:00:00.000Z');
 const INV1 = '00000000-0000-4000-8000-00000000e001';
 const G1 = '00000000-0000-4000-8000-00000000f001';
@@ -139,8 +142,8 @@ describe('every route: Company Admin of THIS company only (tenant guard without 
     ['POST invitations', accountAccessInvitationsHandler, 'POST', { inviteeUserId: EMP, transport: 'extension' }],
     ['POST invitations/revoke', accountAccessInvitationRevokeHandler, 'POST', { invitationId: INV1 }],
     ['GET grants', accountAccessGrantsHandler, 'GET', {}],
-    ['POST grants', accountAccessGrantsHandler, 'POST', { memberId: M, granteeUserId: EMP }],
-    ['POST grants/revoke', accountAccessGrantRevokeHandler, 'POST', { memberId: M, grantId: G1 }],
+    ['POST grants', accountAccessGrantsHandler, 'POST', { accountKey: KM, granteeUserId: EMP }],
+    ['POST grants/revoke', accountAccessGrantRevokeHandler, 'POST', { grantId: G1 }],
   ];
   it.each(routes)('%s: CONTROL an admin passes the guard; an ordinary member -> 403; a non-member -> 403; nothing called', async (_n, h, method, body) => {
     const okRes = await call(h, A, method, body);
@@ -162,10 +165,10 @@ describe('every route: Company Admin of THIS company only (tenant guard without 
     expect(r2.headers.Allow).toBe('POST');
   });
   it('a rate-limited write -> 429, nothing called (CONTROL: the same call un-limited reaches the RPC)', async () => {
-    await call(accountAccessGrantsHandler, A, 'POST', { memberId: M, granteeUserId: EMP });
+    await call(accountAccessGrantsHandler, A, 'POST', { accountKey: KM, granteeUserId: EMP });
     expect(rpcCalls.map((c) => c.fn)).toEqual(['create_salesnav_usage_grant']);
     rpcCalls.length = 0;
-    const r = await call(accountAccessGrantsHandler, A, 'POST', { memberId: M, granteeUserId: EMP }, { rateLimit: async () => false });
+    const r = await call(accountAccessGrantsHandler, A, 'POST', { accountKey: KM, granteeUserId: EMP }, { rateLimit: async () => false });
     expect(r.statusCode).toBe(429);
     expect(rpcCalls).toEqual([]);
   });
@@ -298,36 +301,38 @@ describe('POST /api/salesnav/admin/invitations/revoke', () => {
 
 describe('POST /api/salesnav/admin/grants (create)', () => {
   it('creates a grant on an account THIS company owns; granted_by = the signed-in admin; audited', async () => {
-    const r = await call(accountAccessGrantsHandler, A, 'POST', { memberId: M, granteeUserId: EMP, grantedBy: OUTSIDER });
+    const r = await call(accountAccessGrantsHandler, A, 'POST', { accountKey: KM, granteeUserId: EMP, grantedBy: OUTSIDER });
     expect([r.statusCode, r.body]).toEqual([200, { outcome: 'created' }]);
     expect(rpcCalls).toEqual([{ fn: 'create_salesnav_usage_grant', p_organization_id: ORG, p_member_id: M, p_grantee_user_id: EMP, p_granted_by: ADMIN }]);
     expect(audits).toEqual([expect.objectContaining({ action: 'salesnav_usage_grant.created', metadata: expect.objectContaining({ member_id: M, grantee_user_id: EMP }) })]);
   });
   it('codes: member_not_owned (another company) -> 404, grant_exists -> 409 with the dead-end explained, grantee_not_member -> 404', async () => {
     expect(db.owners.find((o) => o.member_id === M_B)?.organization_id).toBe(ORG_B);
-    const no = await call(accountAccessGrantsHandler, A, 'POST', { memberId: M_B, granteeUserId: EMP });
+    const no = await call(accountAccessGrantsHandler, A, 'POST', { accountKey: accountKeyFor(ORG, M_B), granteeUserId: EMP });
     expect([no.statusCode, no.body]).toEqual([404, { error: 'MEMBER_NOT_OWNED' }]);
-    await call(accountAccessGrantsHandler, A, 'POST', { memberId: M, granteeUserId: EMP });
+    await call(accountAccessGrantsHandler, A, 'POST', { accountKey: KM, granteeUserId: EMP });
     expect(db.grants).toHaveLength(1);
-    const dup = await call(accountAccessGrantsHandler, A, 'POST', { memberId: M, granteeUserId: EMP });
+    const dup = await call(accountAccessGrantsHandler, A, 'POST', { accountKey: KM, granteeUserId: EMP });
     expect([dup.statusCode, dup.body]).toEqual([409, { error: 'GRANT_EXISTS', hint: 'revoke_existing_grant_first' }]);
     expect(isMember(OUTSIDER, ORG)).toBe(false);
-    const gm = await call(accountAccessGrantsHandler, A, 'POST', { memberId: M, granteeUserId: OUTSIDER });
+    const gm = await call(accountAccessGrantsHandler, A, 'POST', { accountKey: KM, granteeUserId: OUTSIDER });
     expect([gm.statusCode, gm.body]).toEqual([404, { error: 'GRANTEE_NOT_MEMBER' }]);
   });
-  it('a non-canonical member id or bad grantee -> 400 before any call', async () => {
-    const a = await call(accountAccessGrantsHandler, A, 'POST', { memberId: 'not-a-member', granteeUserId: EMP });
-    expect([a.statusCode, a.body]).toEqual([400, { error: 'MEMBER_ID_INVALID' }]);
-    const b = await call(accountAccessGrantsHandler, A, 'POST', { memberId: M, granteeUserId: 'x' });
+  it('a raw / malformed account or bad grantee -> 400 before any call', async () => {
+    const a = await call(accountAccessGrantsHandler, A, 'POST', { accountKey: 'not-a-key', granteeUserId: EMP });
+    expect([a.statusCode, a.body]).toEqual([400, { error: 'ACCOUNT_KEY_REQUIRED' }]);
+    const raw = await call(accountAccessGrantsHandler, A, 'POST', { memberId: M, granteeUserId: EMP });
+    expect([raw.statusCode, raw.body]).toEqual([400, { error: 'ACCOUNT_KEY_REQUIRED' }]);
+    const b = await call(accountAccessGrantsHandler, A, 'POST', { accountKey: KM, granteeUserId: 'x' });
     expect([b.statusCode, b.body]).toEqual([400, { error: 'USER_ID_INVALID' }]);
     expect(rpcCalls).toEqual([]);
   });
   it('refused -> 503; LOST -> 200 outcome unknown + audited create_unknown', async () => {
     rpcOverride = () => refused();
-    const rf = await call(accountAccessGrantsHandler, A, 'POST', { memberId: M, granteeUserId: EMP });
+    const rf = await call(accountAccessGrantsHandler, A, 'POST', { accountKey: KM, granteeUserId: EMP });
     expect([rf.statusCode, rf.body]).toEqual([503, { error: 'GRANT_UNAVAILABLE' }]);
     rpcOverride = () => lost();
-    const ls = await call(accountAccessGrantsHandler, A, 'POST', { memberId: M, granteeUserId: EMP });
+    const ls = await call(accountAccessGrantsHandler, A, 'POST', { accountKey: KM, granteeUserId: EMP });
     expect([ls.statusCode, ls.body]).toEqual([200, { outcome: 'unknown' }]);
     expect(audits).toEqual([expect.objectContaining({ action: 'salesnav_usage_grant.create_unknown' })]);
   });
@@ -350,10 +355,13 @@ describe('GET /api/salesnav/admin/grants (list)', () => {
     expect(s).toEqual({ [G1]: ['consented', true], g2: ['pending_consent', false], g3: ['revoked', false] });
     expect(rpcCalls).toEqual([{ fn: 'salesnav_usage_grant_usable', p_organization_id: ORG, p_member_id: M, p_grantee_user_id: EMP }]);
   });
-  it("answers the accounts THIS company holds (073 owner rows, member ids only) for the grant form; another company's are not shown", async () => {
+  it("answers the accounts THIS company holds (073 owner rows, as key + label) for the grant form; another company's are not shown", async () => {
     db.owners.push({ member_id: 'ACoAAAaccessMember0002', organization_id: ORG });
     const r = await call(accountAccessGrantsHandler, A, 'GET');
-    expect(r.body.accounts).toEqual([M, 'ACoAAAaccessMember0002']);
+    expect(r.body.accounts).toEqual([
+      { accountKey: KM, label: 'LinkedIn account ending 0001' },
+      { accountKey: accountKeyFor(ORG, 'ACoAAAaccessMember0002'), label: 'LinkedIn account ending 0002' },
+    ]);
     expect(r.body.accounts_truncated).toBeUndefined();
   });
   it('the owner read not answering -> 503 STORE_UNREADABLE (never "no accounts")', async () => {
@@ -432,7 +440,7 @@ describe('G F3: an ANSWERED but blank / unrecognised write answer may follow a c
     for (const b of blanks) {
       audits.length = 0;
       rpcOverride = () => Promise.resolve(b);
-      const r = await call(accountAccessGrantRevokeHandler, A, 'POST', { memberId: M, grantId: G1 });
+      const r = await call(accountAccessGrantRevokeHandler, A, 'POST', { grantId: G1 });
       expect([b, r.statusCode, r.body]).toEqual([b, 503, { error: 'UNEXPECTED_ANSWER' }]);
       expect(audits).toEqual([expect.objectContaining({ action: 'salesnav_usage_grant.revoke_unknown' })]);
     }
@@ -441,7 +449,7 @@ describe('G F3: an ANSWERED but blank / unrecognised write answer may follow a c
     rpcOverride = () => Promise.resolve({ data: null, error: null, status: 204 });
     const i = await call(accountAccessInvitationsHandler, A, 'POST', { inviteeUserId: EMP, transport: 'extension' });
     expect([i.statusCode, i.body]).toEqual([503, { error: 'UNEXPECTED_ANSWER' }]);
-    const g = await call(accountAccessGrantsHandler, A, 'POST', { memberId: M, granteeUserId: EMP });
+    const g = await call(accountAccessGrantsHandler, A, 'POST', { accountKey: KM, granteeUserId: EMP });
     expect([g.statusCode, g.body]).toEqual([503, { error: 'UNEXPECTED_ANSWER' }]);
     expect(audits.map((a) => a.action)).toEqual(['salesnav_invitation.create_unknown', 'salesnav_usage_grant.create_unknown']);
   });
@@ -453,25 +461,119 @@ describe('POST /api/salesnav/admin/grants/revoke', () => {
       { id: 'g2', organization_id: ORG, member_id: M, grantee_user_id: ADMIN, owner_user_id: null, revoked_at: null });
   });
   it('revokes exactly the named grant (p_grant_id given, owner filter NULL), reason admin_revoked, actor = signed-in admin', async () => {
-    const r = await call(accountAccessGrantRevokeHandler, A, 'POST', { memberId: M, grantId: G1, reason: 'owner_unlinked' });
+    const r = await call(accountAccessGrantRevokeHandler, A, 'POST', { grantId: G1, reason: 'owner_unlinked' });
     expect([r.statusCode, r.body]).toEqual([200, { revoked: 1 }]);
     expect(rpcCalls).toEqual([{ fn: 'revoke_salesnav_usage_grants', p_organization_id: ORG, p_member_id: M, p_owner_user_id: null, p_grant_id: G1, p_actor: ADMIN, p_reason: 'admin_revoked' }]);
     expect(db.grants.find((g) => g.id === 'g2')?.revoked_at).toBeNull();
     expect(audits).toEqual([expect.objectContaining({ action: 'salesnav_usage_grant.revoked', resourceId: G1 })]);
   });
   it('a grant id is REQUIRED (no "revoke all of the member" from this route): missing -> 400, nothing called', async () => {
-    const r = await call(accountAccessGrantRevokeHandler, A, 'POST', { memberId: M });
+    const r = await call(accountAccessGrantRevokeHandler, A, 'POST', {});
     expect([r.statusCode, r.body]).toEqual([400, { error: 'GRANT_ID_INVALID' }]);
     expect(rpcCalls).toEqual([]);
     expect(db.grants.every((g) => g.revoked_at === null)).toBe(true);
   });
   it('refused -> 503; LOST -> 200 revoked unknown + audited revoke_unknown', async () => {
     rpcOverride = () => refused();
-    const rf = await call(accountAccessGrantRevokeHandler, A, 'POST', { memberId: M, grantId: G1 });
+    const rf = await call(accountAccessGrantRevokeHandler, A, 'POST', { grantId: G1 });
     expect([rf.statusCode, rf.body]).toEqual([503, { error: 'REVOKE_UNAVAILABLE' }]);
     rpcOverride = () => lost();
-    const ls = await call(accountAccessGrantRevokeHandler, A, 'POST', { memberId: M, grantId: G1 });
+    const ls = await call(accountAccessGrantRevokeHandler, A, 'POST', { grantId: G1 });
     expect([ls.statusCode, ls.body]).toEqual([200, { revoked: 'unknown' }]);
     expect(audits).toEqual([expect.objectContaining({ action: 'salesnav_usage_grant.revoke_unknown' })]);
+  });
+});
+
+// ---- walk gap 4 (CT 2026-12-12): THE LINKEDIN MEMBER ID NEVER LEAVES THE SERVER on the Company Admin access routes -----
+describe('walk gap 4: no member id in any account-access answer; writes take the opaque key / the grant id', () => {
+  beforeEach(() => {
+    db.invitations.push({ id: INV1, organization_id: ORG, invitee_user_id: EMP, transport: 'extension', created_at: 'x', expires_at: new Date(NOW + 1).toISOString(), redeemed_at: 'r', redeemed_member_id: M, revoked_at: null, revoke_reason: null });
+    db.grants.push({ id: G1, organization_id: ORG, member_id: M, grantee_user_id: EMP, granted_at: '2026-12-10T10:00:00Z', owner_user_id: ADMIN, owner_consented_at: '2026-12-10T10:01:00Z', revoked_at: null, revoke_reason: null });
+    db.bindings.push({ organization_id: ORG, member_id: M, user_id: ADMIN });
+  });
+  it('GET invitations: a redeemed invitation names its account by key + label (no redeemed_member_id); the id appears nowhere', async () => {
+    const r = await call(accountAccessInvitationsHandler, A, 'GET');
+    expect(r.statusCode).toBe(200);
+    expect(r.body.invitations).toHaveLength(1);                                                            // not vacuous
+    expect(r.body.invitations[0]).not.toHaveProperty('redeemed_member_id');
+    expect(r.body.invitations[0].redeemed_account).toEqual({ accountKey: KM, label: 'LinkedIn account ending 0001' });
+    expect(JSON.stringify(r.body)).not.toContain(M);
+  });
+  it('GET grants: each grant names its account by key + label (no member_id); the id appears nowhere', async () => {
+    const r = await call(accountAccessGrantsHandler, A, 'GET');
+    expect(r.statusCode).toBe(200);
+    expect(r.body.grants).toHaveLength(1);
+    expect(r.body.grants[0]).not.toHaveProperty('member_id');
+    expect(r.body.grants[0]).toMatchObject({ id: G1, accountKey: KM, label: 'LinkedIn account ending 0001', usable: true });
+    expect(JSON.stringify(r.body)).not.toContain(M);
+  });
+  it('POST grants: the key maps back over THIS company\'s owned accounts (the RPC gets the id); an unknown key -> 404, nothing called', async () => {
+    const ok = await call(accountAccessGrantsHandler, A, 'POST', { accountKey: KM, granteeUserId: ADMIN });   // ADMIN: EMP already holds a grant on M in this describe (GRANT_EXISTS)
+    expect([ok.statusCode, ok.body]).toEqual([200, { outcome: 'created' }]);
+    expect(rpcCalls).toEqual([expect.objectContaining({ fn: 'create_salesnav_usage_grant', p_member_id: M })]);
+    rpcCalls.length = 0;
+    const other = await call(accountAccessGrantsHandler, A, 'POST', { accountKey: accountKeyFor(ORG_B, M_B), granteeUserId: EMP });
+    expect([other.statusCode, other.body]).toEqual([404, { error: 'MEMBER_NOT_OWNED' }]);
+    expect(rpcCalls).toEqual([]);
+  });
+  it('POST grants: the owned-accounts read not answering -> 503 STORE_UNREADABLE, nothing called', async () => {
+    tableOverride = (name) => (name === 'salesnav_member_owner'
+      ? { select: () => ({ eq: () => ({ order: () => ({ limit: async () => ({ data: null, error: { code: 'XX000' }, status: 500 }) }) }) }) }
+      : undefined);
+    const r = await call(accountAccessGrantsHandler, A, 'POST', { accountKey: KM, granteeUserId: EMP });
+    expect([r.statusCode, r.body]).toEqual([503, { error: 'STORE_UNREADABLE' }]);
+    expect(rpcCalls).toEqual([]);
+  });
+  it('POST grants/revoke: the grant id alone - the account is the grant row\'s own (THIS company); a raw memberId -> 400', async () => {
+    const r = await call(accountAccessGrantRevokeHandler, A, 'POST', { grantId: G1 });
+    expect([r.statusCode, r.body]).toEqual([200, { revoked: 1 }]);
+    expect(rpcCalls).toEqual([expect.objectContaining({ fn: 'revoke_salesnav_usage_grants', p_member_id: M, p_grant_id: G1 })]);
+    rpcCalls.length = 0;
+    const raw = await call(accountAccessGrantRevokeHandler, A, 'POST', { memberId: M, grantId: G1 });
+    expect([raw.statusCode, raw.body]).toEqual([400, { error: 'ACCOUNT_KEY_REQUIRED' }]);
+    expect(rpcCalls).toEqual([]);
+  });
+  it('POST grants/revoke: a grant of ANOTHER company or no such grant -> 404 GRANT_NOT_FOUND; the read failing -> 503; nothing called', async () => {
+    db.grants.push({ id: 'gB0', organization_id: ORG_B, member_id: M_B, grantee_user_id: OUTSIDER, owner_user_id: null, revoked_at: null });
+    const GB = '00000000-0000-4000-8000-00000000f0b0';
+    db.grants[db.grants.length - 1].id = GB;
+    const other = await call(accountAccessGrantRevokeHandler, A, 'POST', { grantId: GB });
+    expect([other.statusCode, other.body]).toEqual([404, { error: 'GRANT_NOT_FOUND' }]);
+    const none = await call(accountAccessGrantRevokeHandler, A, 'POST', { grantId: '00000000-0000-4000-8000-00000000f999' });
+    expect([none.statusCode, none.body]).toEqual([404, { error: 'GRANT_NOT_FOUND' }]);
+    tableOverride = (name) => (name === 'salesnav_account_usage_grants'
+      ? { select: () => ({ eq: () => ({ eq: () => ({ limit: async () => ({ data: null, error: { code: 'XX000' }, status: 500 }) }) }) }) }
+      : undefined);
+    const broken = await call(accountAccessGrantRevokeHandler, A, 'POST', { grantId: G1 });
+    expect([broken.statusCode, broken.body]).toEqual([503, { error: 'STORE_UNREADABLE' }]);
+    expect(rpcCalls).toEqual([]);
+  });
+});
+
+// ---- grant parity (CT 2026-12-12): a usage grant needs the company's accepted SN agreement, like an invitation --------
+describe('grant parity: POST grants refuses before any write unless the SN agreement is accepted (the invitation codes)', () => {
+  it.each([
+    ['not accepted', async () => ({ allowed: false, reason: 'tpig_agreement:required' }), 409, 'AGREEMENT_REQUIRED'],
+    ['superseded', async () => ({ allowed: false, reason: 'tpig_agreement:superseded' }), 409, 'AGREEMENT_REQUIRED'],
+    ['a draft agreement', async () => ({ allowed: false, reason: 'notice_not_final' }), 409, 'AGREEMENT_UNAVAILABLE'],
+    ['provider unresolved (Omnivyra)', async () => ({ allowed: false, reason: 'tpig_agreement:provider_unresolved' }), 409, 'AGREEMENT_UNAVAILABLE'],
+    ['unreadable', async () => ({ allowed: false, reason: 'tpig_agreement:unreadable' }), 503, 'AGREEMENT_UNREADABLE'],
+    ['a throw', async () => { throw new Error('down'); }, 503, 'AGREEMENT_UNREADABLE'],
+  ])('%s -> refused (status and code below); no RPC, no audit, no grant', async (_n, agreement, status, code) => {
+    const r = await call(accountAccessGrantsHandler, A, 'POST', { accountKey: KM, granteeUserId: EMP }, { agreement: agreement as never });
+    expect([r.statusCode, r.body]).toEqual([status, { error: code }]);
+    expect(rpcCalls).toEqual([]);
+    expect(audits).toEqual([]);
+    expect(db.grants).toHaveLength(0);
+  });
+  it('CONTROL: accepted -> the grant is created', async () => {
+    const r = await call(accountAccessGrantsHandler, A, 'POST', { accountKey: KM, granteeUserId: EMP }, { agreement: async () => ({ allowed: true, reason: 'cleared' }) });
+    expect([r.statusCode, r.body]).toEqual([200, { outcome: 'created' }]);
+    expect(db.grants).toHaveLength(1);
+  });
+  it('revoking a grant is NOT gated on the agreement (taking access away is always allowed)', async () => {
+    db.grants.push({ id: G1, organization_id: ORG, member_id: M, grantee_user_id: EMP, owner_user_id: null, revoked_at: null });
+    const r = await call(accountAccessGrantRevokeHandler, A, 'POST', { grantId: G1 }, { agreement: async () => ({ allowed: false, reason: 'tpig_agreement:required' }) });
+    expect([r.statusCode, r.body]).toEqual([200, { revoked: 1 }]);
   });
 });

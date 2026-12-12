@@ -18,6 +18,7 @@ import { attestSeat, recordSeatEvidence } from '../../services/salesNav/allowanc
 import { resolveAllowanceActor, type ResolvedAllowanceActor } from '../../services/salesNav/allowanceActor';
 import * as attestationText from '../../services/salesNav/seatAttestationText';
 import { seatAttestationHandler, type SeatAttestationDeps } from '../../apiHandlers/salesNav/seatAttestationRoutes';
+import { accountKeyFor } from '../../apiHandlers/salesNav/allocationRoutes';
 import { snAttestationCatalogue, snAttestationWording } from '../helpers/snAttestationCatalogue';
 import { bindSalesNavMember } from '../../services/salesNav/store';
 import { fakeDb } from '../helpers/salesNavFakeDb';
@@ -118,7 +119,8 @@ describe('(b) the seat-attestation wording must be APPROVED to attest', () => {
       userCompanyRole: async () => ({ role: 'COMPANY_ADMIN' as never, userId: ADMIN_ID }),
     };
     const res = resFor();
-    await seatAttestationHandler(reqFor({ memberId: M1, action: 'attest', evidenceRef: 'CA-SEAT-1',
+    // walk gap 4 (NAMED): the account by its opaque key
+    await seatAttestationHandler(reqFor({ accountKey: accountKeyFor(ORG, M1), action: 'attest', evidenceRef: 'CA-SEAT-1',
       consentTextVersion: WORDING.version, consentTextHash: TEXT_HASH, paidThrough: '2028-12-31' }), res, deps);
     expect([res._status, res._json]).toEqual([409, { error: 'ATTESTATION_TEXT_UNAVAILABLE' }]);
     expect(e.db.t.salesnav_account_eligibility ?? []).toHaveLength(0);

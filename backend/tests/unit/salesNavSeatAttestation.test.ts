@@ -23,6 +23,7 @@ import { seatAttestationText } from '../../services/salesNav/seatAttestationText
 import catalogueJson from '../../../config/integration-agreements/catalogue.json';
 import { loadAgreementCatalogue } from '../../services/tpig/agreementCatalogue';
 import { seatAttestationHandler, type SeatAttestationDeps } from '../../apiHandlers/salesNav/seatAttestationRoutes';
+import { accountKeyFor } from '../../apiHandlers/salesNav/allocationRoutes';
 import { bindSalesNavMember } from '../../services/salesNav/store';
 import { fakeDb } from '../helpers/salesNavFakeDb';
 
@@ -353,7 +354,8 @@ async function routeEnv(role: 'SUPER_ADMIN' | 'COMPANY_ADMIN' | 'CONTENT_CREATOR
   return { ...e, deps };
 }
 const post = async (deps: SeatAttestationDeps, body: Record<string, unknown>, query?: Record<string, string>) => {
-  const c = call('POST', { memberId: M1, ...body }, query); await seatAttestationHandler(c.req, c.res, deps); return c.res;
+  // walk gap 4 (NAMED): the account by its opaque key - the member id never crosses this Company Admin route
+  const c = call('POST', { accountKey: accountKeyFor(ORG, M1), ...body }, query); await seatAttestationHandler(c.req, c.res, deps); return c.res;
 };
 const attestBody = (over: Record<string, unknown> = {}) => ({ action: 'attest', evidenceRef: 'CA-SEAT-1', consentTextVersion: TEXT_VERSION, consentTextHash: TEXT_HASH, paidThrough: PAID_THROUGH, ...over });
 
@@ -391,7 +393,7 @@ describe('POST/GET /api/salesnav/seat-attestation (company admins only)', () => 
     ['AGREEMENT_NOT_ACCEPTED', 409, async () => decision({ allowed: false, state: 'withdrawn' }), {}],
     ['CONSENT_TEXT_MISMATCH', 400, async () => decision(), { consentTextHash: 'e'.repeat(64) }],
     ['INVALID', 400, async () => decision(), { termDays: 401 }],
-    ['NOT_OWNED', 404, async () => decision(), { memberId: MB }],
+    ['NOT_OWNED', 404, async () => decision(), { accountKey: accountKeyFor(ORG, MB) }],
   ])('%s -> %s', async (code, status, decide, over) => {
     const e = await routeEnv('COMPANY_ADMIN', decide as never);
     const r = await post(e.deps, attestBody(over));
@@ -414,7 +416,7 @@ describe('POST/GET /api/salesnav/seat-attestation (company admins only)', () => 
     const c = call('GET');
     await seatAttestationHandler(c.req, c.res, e.deps);
     expect(c.res._status).toBe(200);
-    expect(c.res._json.members.find((m: any) => m.memberId === M1)).toMatchObject({ state: 'verified', mechanism: 'company_admin_seat_attestation', evidenceRef: 'CA-SEAT-1' });
+    expect(c.res._json.members.find((m: any) => m.accountKey === accountKeyFor(ORG, M1))).toMatchObject({ state: 'verified', mechanism: 'company_admin_seat_attestation', evidenceRef: 'CA-SEAT-1' });
     expect(c.res._json.agreement).toEqual({ accepted: true, state: 'current', agreementVersion: 'v1' });
     expect(c.res._json.attestationText).toEqual({ version: TEXT_VERSION, text: WORDING.text, sha256: TEXT_HASH });
     expect(c.res._json.defaults).toEqual({ termDays: 365, maxTermDays: 400 });
@@ -439,7 +441,57 @@ describe('POST/GET /api/salesnav/seat-attestation (company admins only)', () => 
     const c = call('GET');
     await seatAttestationHandler(c.req, c.res, { ...e.deps, decideAgreement: laterDecide as never, ...(catalogue ? { catalogue: edited } : {}) });
     expect(c.res._status).toBe(200);
-    expect(c.res._json.members.find((m: any) => m.memberId === M1)).toMatchObject({ state: 'verified', currency });
+    expect(c.res._json.members.find((m: any) => m.accountKey === accountKeyFor(ORG, M1))).toMatchObject({ state: 'verified', currency });
+  });
+  // walk gap 4 (CT 2026-12-12): THE LINKEDIN MEMBER ID NEVER LEAVES THE SERVER on this Company Admin surface
+  it('walk gap 4: GET names each account by accountKey + label only - no memberId field, and the id appears nowhere in the body', async () => {
+    const e = await routeEnv('COMPANY_ADMIN');
+    expect((await post(e.deps, attestBody()))._status).toBe(200);
+    const c = call('GET');
+    await seatAttestationHandler(c.req, c.res, e.deps);
+    expect(c.res._status).toBe(200);
+    expect(c.res._json.members.length).toBeGreaterThan(0);                                               // not vacuous
+    for (const m of c.res._json.members) {
+      expect(m).not.toHaveProperty('memberId');
+      expect(m.accountKey).toMatch(/^acct_[0-9a-f]{24}$/);
+    }
+    expect(c.res._json.members.find((m: any) => m.accountKey === accountKeyFor(ORG, M1)).label).toBe(`LinkedIn account ending ${M1.slice(-4)}`);
+    expect(JSON.stringify(c.res._json)).not.toContain(M1);
+  });
+  it('walk gap 4: POST answers carry no member id (attest, revoke)', async () => {
+    const e = await routeEnv('COMPANY_ADMIN');
+    const a = await post(e.deps, attestBody());
+    expect(a._status).toBe(200);
+    expect(JSON.stringify(a._json)).not.toContain(M1);
+    const r = await post(e.deps, { action: 'revoke' });
+    expect(r._status).toBe(200);
+    expect(JSON.stringify(r._json)).not.toContain(M1);
+  });
+  it.each([
+    ['a raw memberId (even an owned one)', { accountKey: undefined, memberId: M1 }],
+    ['a raw memberId beside a valid key', { memberId: M1 }],
+    ['no key', { accountKey: undefined }],
+    ['a malformed key', { accountKey: 'acct_xyz' }],
+    ['a member id sent AS the key', { accountKey: M1 }],
+  ])('walk gap 4: POST with %s -> 400 ACCOUNT_KEY_REQUIRED, nothing written', async (_n, over) => {
+    const e = await routeEnv('COMPANY_ADMIN');
+    const r = await post(e.deps, attestBody(over));
+    expect([r._status, r._json]).toEqual([400, { error: 'ACCOUNT_KEY_REQUIRED' }]);
+    expect(e.db.t.salesnav_account_eligibility).toHaveLength(0);
+  });
+  it('walk gap 4 CONTROL: the same body with the account key attests (200)', async () => {
+    const e = await routeEnv('COMPANY_ADMIN');
+    expect((await post(e.deps, attestBody()))._status).toBe(200);
+    expect(e.db.t.salesnav_account_eligibility).toHaveLength(1);
+  });
+  it('walk gap 4: the owned-accounts read failing on POST -> 503 UNREADABLE, nothing written', async () => {
+    const e = await routeEnv('COMPANY_ADMIN');
+    const broken = (name: string) => (name === 'salesnav_member_owner'
+      ? { select: () => ({ eq: async () => ({ data: null, error: { code: 'XX000' }, status: 500 }) }) }
+      : e.db.table(name));
+    const r = await post({ ...e.deps, store: { ...e.deps.store, table: broken as never } }, attestBody());
+    expect([r._status, r._json]).toEqual([503, { error: 'UNREADABLE' }]);
+    expect(e.db.t.salesnav_account_eligibility).toHaveLength(0);
   });
   it('an unknown action -> 400; another method -> 405; a missing companyId -> 400', async () => {
     const e = await routeEnv('COMPANY_ADMIN');
