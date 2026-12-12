@@ -88,6 +88,15 @@ export async function loadSalesNavHistory(companyId: string): Promise<HistoryLoa
 
 export type WriteOutcome = { outcome: 'done'; replayed?: boolean; consentRecordId?: string | null } | { outcome: 'refused'; code: string | null; status: number } | { outcome: 'unknown' };
 
+/**
+ * Walk gap 3 (CT 2026-12-12): the governance routes answer these two refusals with 503, but acceptanceService throws
+ * both BEFORE any write (the admin / member check and the ledger read) - so they are DEFINITE: nothing was recorded.
+ * Only these, and only in the routes' own refusal shape; every other 5xx stays 'unknown' (write_failed may have
+ * committed; a codeless / synthetic 503 says nothing).
+ */
+const PRE_WRITE_503_CODES: ReadonlySet<string> = new Set(['membership_unknown', 'acceptance_state_unreadable']);
+const GOVERNANCE_REFUSAL = /^INTEGRATION_AGREEMENT_[A-Z]+_REFUSED$/;
+
 async function post(path: string, companyId: string, payload: Record<string, unknown>): Promise<WriteOutcome> {
   let r: Response;
   try {
@@ -105,9 +114,14 @@ async function post(path: string, companyId: string, payload: Record<string, unk
       consentRecordId: typeof body?.consentRecordId === 'string' ? body.consentRecordId : null,
     };
   }
-  // 5xx (including apiFetch's synthetic 503 for a lost request) = we cannot see what happened
+  const code = body && typeof body.code === 'string' ? body.code : null;
+  // walk gap 3: the code is read FIRST - a definite pre-write 503 refusal keeps its own words
+  if (r.status === 503 && code && PRE_WRITE_503_CODES.has(code) && typeof body?.error === 'string' && GOVERNANCE_REFUSAL.test(body.error)) {
+    return { outcome: 'refused', code, status: r.status };
+  }
+  // any other 5xx (including apiFetch's synthetic 503 for a lost request) = we cannot see what happened
   if (r.status >= 500) return { outcome: 'unknown' };
-  return { outcome: 'refused', code: body && typeof body.code === 'string' ? body.code : null, status: r.status };
+  return { outcome: 'refused', code, status: r.status };
 }
 
 export interface AcceptPayload {

@@ -14,7 +14,7 @@ import { fireEvent, render, screen, within } from '@testing-library/react';
 import '@testing-library/jest-dom';
 import { closedEligibility, OPEN_ELIGIBILITY } from '../helpers/salesNavEligibilityFixture';
 import SalesNavRequestForm, { validateListUrl } from '../../../components/prospects/salesnav/request/SalesNavRequestForm';
-import { BLOCKER_TEXT, OWNER_LABEL } from '../../../components/prospects/salesnav/request/requestReadinessText';
+import { ALLOWANCE_REFUSAL_TEXT, BLOCKER_TEXT, OWNER_LABEL } from '../../../components/prospects/salesnav/request/requestReadinessText';
 import SalesNavRunMonitor from '../../../components/prospects/salesnav/run/SalesNavRunMonitor';
 import { buildMonitorModel, PHASE_TITLE } from '../../../components/prospects/salesnav/run/runMonitorModel';
 import { REQUEST_BLOCKERS } from '../../services/salesNav/accountEligibility';
@@ -292,19 +292,30 @@ describe('integration 2026-12-04: the URL field is always usable; submit is disa
       BLOCKER_TEXT.provider_authorisation_pending.why, 'Paste a Sales Navigator saved lead list, saved search or people search link.']);
     expect(screen.getByTestId('submit-disabled-reason')).toHaveTextContent('Submit is unavailable until: 5 prerequisites are met.');
   });
-  it("subscription_unverified tells the customer to ask the Omnivyra Super Admin to record the seat", () => {
-    expect(BLOCKER_TEXT.subscription_unverified.next).toBe('Ask your Omnivyra Super Admin to record your Sales Navigator seat, then press "Check again".');
-    expect(BLOCKER_TEXT.subscription_unverified.owner).toBe('omnivyra');
+  // walk gap 6 (CT 2026-12-12, NAMED copy + owner change): the seat is attested by the Company Admin (060 Team seats)
+  it("subscription_unverified tells the customer to ask their Company Admin to attest the seat", () => {
+    expect(BLOCKER_TEXT.subscription_unverified.next).toBe('Ask your Company Admin to attest your Sales Navigator seat (Team seats), then press "Check again".');
+    expect(BLOCKER_TEXT.subscription_unverified.owner).toBe('company_admin');
+  });
+  it("subscription_expired tells the customer to ask their Company Admin to renew the attestation", () => {
+    expect(BLOCKER_TEXT.subscription_expired.next).toBe('Ask your Company Admin to renew the Sales Navigator seat attestation for the connected account (Team seats), then press "Check again".');
+    expect(BLOCKER_TEXT.subscription_expired.owner).toBe('company_admin');
+  });
+  it('no seat text names an Omnivyra Super Admin as the one who records the seat (entitlement stays Omnivyra\'s)', () => {
+    for (const t of [BLOCKER_TEXT.subscription_unverified, BLOCKER_TEXT.subscription_expired, ALLOWANCE_REFUSAL_TEXT.not_eligible, ALLOWANCE_REFUSAL_TEXT.eligibility_expired]) {
+      expect(`${t.why} ${t.next}`).not.toMatch(/Super Admin/);
+    }
+    expect(ALLOWANCE_REFUSAL_TEXT.company_not_entitled.owner).toBe('omnivyra');                              // CONTROL
   });
   it("C's allowance: this account's figure and the company's aggregate (never a default 150)", () => {
     renderForm({ ...OPEN_ELIGIBILITY, allowance: { dailyLimit: 120, usedToday: 20, remaining: 5, companyCap: 50, companyRemaining: 5, refusal: null } });
     expect(screen.getByTestId('request-allowance')).toHaveTextContent('5 of 120 leads left for this account (company: 5 of 50 left)');
   });
   it.each([
-    ['not_eligible', 'No Sales Navigator seat is recorded', 'Ask your Omnivyra Super Admin to record your Sales Navigator seat.', 'Omnivyra'],
+    ['not_eligible', 'No Sales Navigator seat is recorded', 'Ask your Company Admin to attest your Sales Navigator seat (Team seats).', 'Your company administrator'],
     ['company_not_entitled', 'no Sales Navigator entitlement', "Ask your Omnivyra Super Admin to set your company's Sales Navigator entitlement.", 'Omnivyra'],
     ['account_suspended', 'suspended this account', 'Ask your company administrator to resume it.', 'Your company administrator'],
-    ['eligibility_expired', 'seat record for this account has expired', 'renew your Sales Navigator seat record', 'Omnivyra'],
+    ['eligibility_expired', 'seat record for this account has expired', 'Ask your Company Admin to renew your Sales Navigator seat attestation (Team seats).', 'Your company administrator'],
     // owner brief §7 / coordinator 2026-12-08: the database's newest-row rule lapses an attestation the app still honours
     ['attestation_newer_acceptance_live', 'a newer acceptance of that agreement is also on record',
       'withdraw the current acceptance, accept the Sales Navigator agreement again and then record the seat attestation again', 'Your company administrator'],

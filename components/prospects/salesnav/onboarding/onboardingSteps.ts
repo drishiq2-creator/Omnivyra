@@ -129,7 +129,7 @@ export const STATUS_LABEL: Record<OnboardingStepStatus, string> = {
 };
 
 const NOT_YET_VERIFIABLE_TEXT: Record<NotYetVerifiableReason, string> = {
-  seat_not_recorded: 'Omnivyra has no Sales Navigator seat on record for this account (a LinkedIn sign-in does not prove a subscription). Until an Omnivyra Super Admin records the seat, submission stays closed.',
+  seat_not_recorded: 'Omnivyra has no Sales Navigator seat on record for this account (a LinkedIn sign-in does not prove a subscription). Until your Company Admin attests the seat (Team seats), submission stays closed.',
   no_supported_mechanism: 'Omnivyra cannot yet verify a Sales Navigator subscription. A LinkedIn sign-in does not prove one, and there is no approved way to check it yet, so submission stays closed.',
   legal_stop: 'Checking this would read a LinkedIn page, which stays off until LinkedIn permission and Omnivyra\'s legal clearance are in place.',
   no_account_associated: 'There is nothing to check until a Sales Navigator account is associated.',
@@ -339,16 +339,17 @@ function subscriptionStep(account: SalesNavAccountReadinessSignal): Draft {
     case 'verified': return pass('complete', [`Sales Navigator subscription verified${s.verifiedAt ? ` on ${s.verifiedAt.slice(0, 10)}` : ''}.`], 'customer');
     case 'not_eligible':
       if (s.reason === 'subscription_expired') {
-        return block('action_needed', NOT_ELIGIBLE_TEXT[s.reason], 'Ask your Omnivyra Super Admin to renew your Sales Navigator seat record.', 'omnivyra_admin');
+        return block('action_needed', NOT_ELIGIBLE_TEXT[s.reason], 'Ask your Company Admin to renew the Sales Navigator seat attestation for your account (Team seats).', 'company_admin');
       }
       return block('action_needed', NOT_ELIGIBLE_TEXT[s.reason], s.reason === 'consent_withdrawn' ? 'A Company Admin must accept the agreement again.' : 'Use a LinkedIn account with an active Sales Navigator subscription.', 'customer');
     case 'not_yet_verifiable': {
-      // integration 2026-12-04: every step that is not met says WHO acts and HOW
+      // integration 2026-12-04: every step that is not met says WHO acts and HOW. Walk gap 6 (CT 2026-12-12): 060 -
+      // the company's Company Admin attests the seat (Team seats); an Omnivyra Super Admin can still record evidence
       if (s.reason === 'seat_not_recorded') {
-        return block('not_yet_verifiable', NOT_YET_VERIFIABLE_TEXT[s.reason], 'Ask your Omnivyra Super Admin to record your Sales Navigator seat.', 'omnivyra_admin');
+        return block('not_yet_verifiable', NOT_YET_VERIFIABLE_TEXT[s.reason], 'Ask your Company Admin to attest your Sales Navigator seat (Team seats).', 'company_admin');
       }
       if (s.reason === 'no_account_associated') {
-        return block('not_yet_verifiable', NOT_YET_VERIFIABLE_TEXT[s.reason], 'Associate your Sales Navigator account first (Sales Navigator account association); then ask your Omnivyra Super Admin to record its seat.', 'customer');
+        return block('not_yet_verifiable', NOT_YET_VERIFIABLE_TEXT[s.reason], 'Associate your Sales Navigator account first (Sales Navigator account association); then ask your Company Admin to attest its seat (Team seats).', 'customer');
       }
       const actor: OnboardingActor = s.reason === 'signal_not_provided' ? 'omnivyra_admin' : 'external_provider';
       return block('not_yet_verifiable', NOT_YET_VERIFIABLE_TEXT[s.reason], null, actor);

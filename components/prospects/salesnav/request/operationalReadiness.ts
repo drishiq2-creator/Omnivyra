@@ -64,6 +64,7 @@ const ADMIN_STEPS: ReadonlySet<OnboardingStepId> = new Set<OnboardingStepId>(['m
 function responsibleFor(s: OnboardingStep): ResponsibleParty {
   if (s.actor === 'external_provider') return 'linkedin_legal';
   if (s.actor === 'omnivyra_admin') return 'omnivyra';
+  if (s.actor === 'company_admin') return 'company_admin';
   return ADMIN_STEPS.has(s.id) ? 'company_admin' : 'you';
 }
 

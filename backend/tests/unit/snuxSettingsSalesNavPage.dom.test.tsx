@@ -416,6 +416,6 @@ describe('Outstanding prerequisites: actionable first, ONE card for what waits o
     await waitFor(() => expect(stepStatus('subscription_eligibility')).toBe('not_yet_verifiable'));
     await waitFor(() => expect(screen.getByTestId('sn-outstanding-legal-group')).toBeInTheDocument());
     expect(screen.getByTestId('sn-outstanding-legal-group')).not.toContainElement(step('subscription_eligibility'));
-    expect(within(step('subscription_eligibility')).getByTestId('onboarding-step-subscription_eligibility-next')).toHaveTextContent(/Super Admin/);
+    expect(within(step('subscription_eligibility')).getByTestId('onboarding-step-subscription_eligibility-next')).toHaveTextContent(/Ask your Company Admin to attest/);   // walk gap 6 (NAMED): the Company Admin attests the seat
   });
 });
