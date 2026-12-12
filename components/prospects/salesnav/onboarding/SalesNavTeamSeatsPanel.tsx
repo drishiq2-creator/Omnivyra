@@ -12,6 +12,9 @@
  *  - G F1 on §3: an attested seat that no longer counts (the server's currency) says why and offers Renew
  *  - G F6: the paid-through date is a UTC calendar day (labelled so; no day before today, UTC)
  *  - a failed read says so; it is never shown as "no accounts"
+ *  - walk gap 5 (CT 2026-12-12): the route answers 403 to anyone but THIS company's Company Admin (a Super Admin records
+ *    evidence on its own route) - the panel says who attests, never "could not be read"
+ *  - walk gap 8: the term and its maximum are the server's defaults, shown only once it answered
  */
 import React, { useCallback, useEffect, useState } from 'react';
 import { apiFetch } from '@/lib/apiFetch';
@@ -45,6 +48,9 @@ const ERROR_TEXT: Record<string, string> = {
   FORBIDDEN: 'Only a Company Admin of this company can attest seats.',
 };
 const READ_ERROR = 'The team seats could not be read. Try again in a moment.';
+/** walk gap 5: the seat route's own refusal for a viewer who is not THIS company's Company Admin. */
+export const NOT_ADMIN_TEXT = 'Only a Company Admin of this company attests its team\'s Sales Navigator seats. Omnivyra records seat evidence from its own admin console, not here.';
+const NOT_ADMIN_CODES = new Set(['COMPANY_ADMIN_REQUIRED', 'ALLOWANCE_ADMIN_REQUIRED']);
 const STATE_TEXT: Record<Member['state'], string> = { verified: 'Attested', unverified: 'Not attested', expired: 'Expired', unreadable: 'Could not be read' };
 const CURRENCY_TEXT: Record<string, string> = {
   wording_changed: 'Lapsed: the attestation wording changed - renew it',
@@ -67,11 +73,17 @@ export default function SalesNavTeamSeatsPanel({ companyId }: { companyId: strin
   const [paid, setPaid] = useState<Record<string, string>>({});
   const [result, setResult] = useState<string | null>(null);
   const [confirmed, setConfirmed] = useState<Record<string, boolean>>({});
+  const [notAdmin, setNotAdmin] = useState(false);
   const url = `/api/salesnav/seat-attestation?companyId=${encodeURIComponent(companyId)}`;
 
   const load = useCallback(async () => {
     try {
       const r = await apiFetch(url);
+      if (r.status === 403) {
+        let code = '';
+        try { code = String(((await r.json()) as { error?: unknown }).error ?? ''); } catch { /* no body */ }
+        if (NOT_ADMIN_CODES.has(code)) { setData(null); setNotAdmin(true); setError(null); return; }
+      }
       if (!r.ok) { setData(null); setError(READ_ERROR); return; }
       setData(await r.json() as Listing); setError((e) => (e === READ_ERROR ? null : e));   // a write's error stays
     } catch { setData(null); setError(READ_ERROR); }
@@ -111,11 +123,15 @@ export default function SalesNavTeamSeatsPanel({ companyId }: { companyId: strin
   return (
     <section className="mt-4 rounded border border-gray-200 p-3" data-testid="team-seats">
       <h3 className="font-semibold">Team seats</h3>
-      <p className="text-sm text-gray-600">Attest which of your team&apos;s linked LinkedIn accounts hold a Sales Navigator seat. Each attestation lasts 365 days unless you choose fewer (at most 400), and never beyond the seat&apos;s paid-through date.</p>
+      <p className="text-sm text-gray-600">Attest which of your team&apos;s linked LinkedIn accounts hold a Sales Navigator seat. An attestation never lasts beyond the seat&apos;s paid-through date.</p>
+      {notAdmin && <p className="text-sm text-gray-700" data-testid="team-seats-not-admin">{NOT_ADMIN_TEXT}</p>}
       {error && <p role="alert" className="text-sm text-red-700" data-testid="team-seats-error">{error}</p>}
       {result && <p role="status" className="text-sm text-green-700" data-testid="team-seats-result">{result}</p>}
       {data && (
         <>
+          <p className="text-sm text-gray-600" data-testid="team-seats-term">
+            Each attestation lasts {data.defaults.termDays} days unless you choose fewer (at most {data.defaults.maxTermDays}).
+          </p>
           {!data.agreement.accepted && (
             <p className="text-sm text-amber-700" data-testid="team-seats-agreement">
               Accept the current Sales Navigator agreement first. Until then no seat can be attested, and existing attestations do not count.

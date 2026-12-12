@@ -106,7 +106,17 @@ describe('sections, in the owner\'s order', () => {
     serve({ 'GET /api/salesnav/setup': json(200, stopSetup) });
     renderPage({ probe: async () => notSignedIn, isCompanyAdmin: false });
     await waitFor(() => expect(screen.getByTestId('salesnav-accounts-panel')).toBeInTheDocument());
-    expect(accountsProps[accountsProps.length - 1]).toEqual({ companyId: COMPANY, isCompanyAdmin: false, currentUserId: USER_B });
+    // walk gap 5 (CT 2026-12-12, NAMED prop change): canAttestSeats = a Company Admin of THIS company (the seat route's rule)
+    expect(accountsProps[accountsProps.length - 1]).toEqual({ companyId: COMPANY, isCompanyAdmin: false, canAttestSeats: false, currentUserId: USER_B });
+  });
+  it.each([
+    ['a platform Super Admin (revoke controls, no company role)', { isCompanyAdmin: true, canAcceptCompanyAgreements: false }, false],
+    ['the Company Admin of this company', { isCompanyAdmin: true, canAcceptCompanyAgreements: true }, true],
+  ])('walk gap 5: %s -> canAttestSeats %s (the panel matches the seat route)', async (_n, roles, expected) => {
+    serve({ 'GET /api/salesnav/setup': json(200, stopSetup) });
+    renderPage({ probe: async () => notSignedIn, ...roles });
+    await waitFor(() => expect(screen.getByTestId('salesnav-accounts-panel')).toBeInTheDocument());
+    expect(accountsProps[accountsProps.length - 1]).toEqual(expect.objectContaining({ isCompanyAdmin: true, canAttestSeats: expected }));
   });
 });
 

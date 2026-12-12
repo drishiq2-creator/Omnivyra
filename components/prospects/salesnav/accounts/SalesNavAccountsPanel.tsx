@@ -22,10 +22,17 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { apiFetch } from '@/lib/apiFetch';
 import { getSalesNavSetup, type SalesNavSetup } from '../salesNavClient';
-import { ERROR_TEXT, REFUSAL_TEXT } from '../allocation/SalesNavAllocationPanel';
-import SalesNavTeamSeatsPanel from '../onboarding/SalesNavTeamSeatsPanel';
+import { allocationErrorText, REFUSAL_TEXT } from '../allocation/SalesNavAllocationPanel';
+import SalesNavTeamSeatsPanel, { NOT_ADMIN_TEXT } from '../onboarding/SalesNavTeamSeatsPanel';
 
-export interface SalesNavAccountsPanelProps { companyId: string; isCompanyAdmin: boolean; currentUserId: string | null }
+export interface SalesNavAccountsPanelProps {
+  companyId: string; isCompanyAdmin: boolean; currentUserId: string | null;
+  /**
+   * walk gap 5 (CT 2026-12-12): the viewer is a Company Admin of THIS company - the seat-attestation route's own rule (a
+   * platform Super Admin sees the admin view but is refused there). false -> Team seats is not mounted; its words show.
+   */
+  canAttestSeats?: boolean;
+}
 
 /** Where a member connects their OWN account (this settings page: extension pairing + onboarding). */
 export const MEMBER_CONNECT_PATH = '/settings/integrations/sales-navigator#sn-browser-extension';
@@ -133,7 +140,7 @@ const providerCleared = (setup: Load<SalesNavSetup>): boolean | null => {
   return pa ? pa.extension === true || pa.playwright === true : null;
 };
 
-export default function SalesNavAccountsPanel({ companyId, isCompanyAdmin, currentUserId }: SalesNavAccountsPanelProps) {
+export default function SalesNavAccountsPanel({ companyId, isCompanyAdmin, canAttestSeats, currentUserId }: SalesNavAccountsPanelProps) {
   const [alloc, setAlloc] = useState<Load<AllocationView>>(isCompanyAdmin ? { s: 'loading' } : { s: 'skipped' });
   const [setup, setSetup] = useState<Load<SalesNavSetup>>({ s: 'loading' });
   const [users, setUsers] = useState<Load<User[]>>(isCompanyAdmin ? { s: 'loading' } : { s: 'skipped' });
@@ -183,7 +190,8 @@ export default function SalesNavAccountsPanel({ companyId, isCompanyAdmin, curre
       const r = await apiFetch(allocUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ companyId, accountKey, ...patch }) });
       if (!r.ok) {
         const j = await r.json().catch(() => ({}));
-        setActionError(ERROR_TEXT[String(j?.error)] ?? 'The change could not be confirmed. Reload to see the current allocation, then try again.');
+        // walk gap 9: the route's own words; a definite 4xx is never "could not be confirmed"
+        setActionError(allocationErrorText(r.status, j?.error));
       }
     } catch { setActionError('The change could not be confirmed. Reload to see the current allocation, then try again.'); }
     finally { await loadAlloc(); setBusy(null); }
@@ -329,7 +337,7 @@ export default function SalesNavAccountsPanel({ companyId, isCompanyAdmin, curre
                       <td className="pr-3">
                         <div className="flex flex-wrap items-center gap-2">
                           <label className="flex items-center gap-1 text-gray-700">Daily allocation
-                            <input type="number" min={0} max={company.policyMax} value={draft[a.accountKey] ?? ''} placeholder={`default ${company.policyDefault}`}
+                            <input type="number" min={0} max={company.entitlementDaily === null ? company.policyMax : Math.min(company.policyMax, company.entitlementDaily)} value={draft[a.accountKey] ?? ''} placeholder={`default ${company.policyDefault}`}
                               onChange={(e) => setDraft((d) => ({ ...d, [a.accountKey]: e.target.value }))} className="w-20 rounded border border-gray-300 px-2 py-1" />
                           </label>
                           <button type="button" disabled={busy === a.accountKey}
@@ -441,7 +449,9 @@ export default function SalesNavAccountsPanel({ companyId, isCompanyAdmin, curre
               Seat evidence records that an account holds a Sales Navigator seat. It is not LinkedIn&apos;s authorisation and runs nothing by itself.
               A seat that Omnivyra revoked can be restored only by Omnivyra.
             </p>
-            <SalesNavTeamSeatsPanel companyId={companyId} />
+            {canAttestSeats === false
+              ? <p className="mt-2 text-sm text-gray-700" data-testid="team-seats-not-admin">{NOT_ADMIN_TEXT}</p>
+              : <SalesNavTeamSeatsPanel companyId={companyId} />}
           </div>
           <div>
             <h3 className="text-base font-semibold text-gray-900">Request reconnection or revoke</h3>

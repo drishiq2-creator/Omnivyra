@@ -114,7 +114,8 @@ export default function SalesNavIntegrationSettings({
       )}
 
       <Section id="accounts" title="Accounts, seats & allowance" testId="sn-settings-accounts">
-        <SalesNavAccountsPanel companyId={companyId} isCompanyAdmin={isCompanyAdmin} currentUserId={currentUserId} />
+        {/* walk gap 5: Team seats only for a Company Admin of THIS company (the seat route's rule; a Super Admin is refused) */}
+        <SalesNavAccountsPanel companyId={companyId} isCompanyAdmin={isCompanyAdmin} canAttestSeats={canAcceptCompanyAgreements} currentUserId={currentUserId} />
         {/* G N-3 / brief §3: a Company Admin releases a LinkedIn account no user here is linked to (the server re-checks) */}
         <UnboundMembersPanel companyId={companyId} isCompanyAdmin={isCompanyAdmin} />
         {/* SN B3: invitations + usage grants. Company Admin of THIS company only (canAcceptCompanyAgreements: a platform

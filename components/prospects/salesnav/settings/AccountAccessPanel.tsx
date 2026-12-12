@@ -34,7 +34,7 @@ const REFUSAL_TEXT: Record<string, string> = {
   MEMBER_NOT_OWNED: 'Your company does not hold this LinkedIn account (any more).',
   COMPANY_ADMIN_REQUIRED: 'Only a Company Admin can do this.',
   RATE_LIMITED: 'Too many changes in a short time. Wait a minute and try again.',
-  EXPIRY_INVALID: 'The invitation must last between 1 hour and 7 days.',
+  EXPIRY_INVALID: 'The invitation lifetime is outside the range Omnivyra allows.',
   // SN P2-B3 (CT decision E): adding an account needs the company's accepted Sales Navigator agreement
   AGREEMENT_REQUIRED: 'Accept the current Sales Navigator agreement for your company first (Sales Navigator setup), then invite.',
   AGREEMENT_UNAVAILABLE: 'The Sales Navigator agreement is not available to accept yet, so no account can be added.',
@@ -55,6 +55,13 @@ export function writeOutcomeOf(status: number, body: Record<string, unknown> | n
   if (status === 503 && error && error !== 'UNEXPECTED_ANSWER') return { kind: 'refused', text: 'Unavailable right now. Nothing was changed. Try again later.' };
   return { kind: 'unknown', text: UNKNOWN_TEXT };
 }
+
+/** walk gap 8: the server's invitation lifetime in words (whole days as days, otherwise hours). */
+export function lifetimeText(hours: number): string {
+  if (hours % 24 === 0) { const d = hours / 24; return `${d} day${d === 1 ? '' : 's'}`; }
+  return `${hours} hour${hours === 1 ? '' : 's'}`;
+}
+const positiveInt = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v > 0;
 
 export const INVITATION_STATE_TEXT: Record<Invitation['state'], string> = {
   open: 'Waiting for them to sign in with the extension', expired: 'Expired', redeemed: 'Connected', revoked: 'Revoked',
@@ -84,6 +91,7 @@ async function post(url: string, body: unknown): Promise<{ status: number; body:
 export default function AccountAccessPanel({ companyId, isCompanyAdmin }: { companyId: string; isCompanyAdmin: boolean }) {
   const q = `?companyId=${encodeURIComponent(companyId)}`;
   const [invites, setInvites] = useState<Load<Invitation[]>>({ s: 'loading' });
+  const [limits, setLimits] = useState<{ defaultHours: number; maxHours: number } | null>(null);
   const [grants, setGrants] = useState<Load<{ grants: Grant[]; accounts: string[] }>>({ s: 'loading' });
   const [users, setUsers] = useState<Load<User[]>>({ s: 'loading' });
   const [outcome, setOutcome] = useState<WriteOutcome | null>(null);
@@ -99,6 +107,8 @@ export default function AccountAccessPanel({ companyId, isCompanyAdmin }: { comp
       getJson(`/api/salesnav/admin/invitations${q}`), getJson(`/api/salesnav/admin/grants${q}`), getJson(`/api/company/users${q}`),
     ]);
     setInvites(i && Array.isArray(i.invitations) ? { s: 'ok', v: i.invitations as Invitation[] } : { s: 'error' });
+    const l = (i?.limits ?? null) as { defaultHours?: unknown; maxHours?: unknown } | null;
+    setLimits(l && positiveInt(l.defaultHours) && positiveInt(l.maxHours) ? { defaultHours: l.defaultHours, maxHours: l.maxHours } : null);
     setGrants(g && Array.isArray(g.grants) && Array.isArray(g.accounts)
       ? { s: 'ok', v: { grants: g.grants as Grant[], accounts: (g.accounts as unknown[]).filter((a): a is string => typeof a === 'string') } }
       : { s: 'error' });
@@ -136,7 +146,8 @@ export default function AccountAccessPanel({ companyId, isCompanyAdmin }: { comp
         <h4 className="text-xs font-semibold text-gray-800">Invite a member to connect their account</h4>
         <p className="text-xs text-gray-600">
           Only a Company Admin can start adding a Sales Navigator account. The member you invite then signs in to LinkedIn in
-          Chrome with the Omnivyra extension, which connects their account to your company. Invitations last 3 days.
+          Chrome with the Omnivyra extension, which connects their account to your company.
+          {limits && <span data-testid="sn-access-invitation-lifetime"> Invitations last {lifetimeText(limits.defaultHours)}.</span>}
         </p>
         {users.s === 'error' && couldNotLoad('sn-access-users-error')}
         {users.s === 'ok' && (

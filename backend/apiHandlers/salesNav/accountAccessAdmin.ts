@@ -155,7 +155,11 @@ export async function accountAccessInvitationsHandler(req: NextApiRequest, res: 
       id: r.id, invitee_user_id: r.invitee_user_id, transport: r.transport, expires_at: r.expires_at,
       state: invitationState(r, now), redeemed_member_id: r.redeemed_member_id ?? null, revoke_reason: r.revoke_reason ?? null,
     }));
-    return res.status(200).json({ invitations, ...(rows.length > ACCESS_LIST_LIMIT ? { truncated: true } : {}) });
+    // walk gap 8 (CT 2026-12-12): the lifetimes the panel shows are these, never its own
+    return res.status(200).json({
+      invitations, limits: { defaultHours: INVITATION_DEFAULT_HOURS, maxHours: INVITATION_MAX_HOURS },
+      ...(rows.length > ACCESS_LIST_LIMIT ? { truncated: true } : {}),
+    });
   }
   const { inviteeUserId, transport, expiresInHours } = ctx.body;
   if (typeof inviteeUserId !== 'string' || !UUID.test(inviteeUserId)) return res.status(400).json({ error: 'USER_ID_INVALID' });

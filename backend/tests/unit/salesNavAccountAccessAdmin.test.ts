@@ -256,7 +256,8 @@ describe('GET /api/salesnav/admin/invitations (list)', () => {
   });
   it('a read that is not an answer -> 503 STORE_UNREADABLE, never an empty list (CONTROL: the same table answering gives 200)', async () => {
     const good = await call(accountAccessInvitationsHandler, A, 'GET');
-    expect([good.statusCode, good.body]).toEqual([200, { invitations: [] }]);
+    // walk gap 8 (CT 2026-12-12, NAMED body change): the read also carries the server's invitation lifetimes
+    expect([good.statusCode, good.body]).toEqual([200, { invitations: [], limits: { defaultHours: 72, maxHours: 168 } }]);
     tableOverride = (name) => (name === 'salesnav_account_invitations'
       ? { select: () => ({ eq: () => ({ order: () => ({ limit: async () => ({ data: null, error: { code: 'PGRST205' }, status: 404 }) }) }) }) }
       : undefined);
