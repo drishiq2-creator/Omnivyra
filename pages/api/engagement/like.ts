@@ -21,6 +21,7 @@ import { supabase } from '../../../backend/db/supabaseClient';
 import { executeAction } from '../../../backend/services/communityAiActionExecutor';
 import { incrementReplyLike } from '../../../backend/services/responsePerformanceService';
 import { resolveEngagementCapability } from '../../../backend/services/engagementCapabilityMap';
+import { classifyLikeExecution, executionErrorText, LIKE_UNCONFIRMED_CODE, LIKE_UNCONFIRMED_MESSAGE } from '../../../backend/services/engagement/likeExecutionOutcome';
 import { logAuditEvent } from '../../../backend/services/auditLoggingService';
 
 type LikeBody = {
@@ -91,16 +92,19 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       .eq('id', messageId)
       .maybeSingle();
 
-    if (msgError || !message) {
+    // G pass (b): a failed read is not "not found".
+    if (msgError) return res.status(503).json({ error: 'Could not read the message. Nothing was liked; try again.', code: 'ENGAGEMENT_READ_FAILED' });
+    if (!message) {
       return res.status(404).json({ error: 'Message not found' });
     }
 
-    const { data: thread } = await supabase
+    const { data: thread, error: threadError } = await supabase
       .from('engagement_threads')
       .select('id, organization_id')
       .eq('id', message.thread_id)
       .maybeSingle();
 
+    if (threadError) return res.status(503).json({ error: 'Could not read the message thread. Nothing was liked; try again.', code: 'ENGAGEMENT_READ_FAILED' });
     if (!thread || thread.organization_id !== organizationId) {
       return res.status(403).json({ error: 'Message thread not found or access denied' });
     }
@@ -142,10 +146,25 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
       { source: 'manual', persist: true, auto_insert: true }
     );
 
-    if (!result.ok || result.status !== 'executed') {
+    // G pass (b) item 9: one contract with bulk-like. A like whose outcome is unknown (sent_unverified,
+    // OUTCOME_UNKNOWN / provider_call_started, dispatched) is 'unconfirmed' (202, never offered as a retry);
+    // 502 PLATFORM_EXECUTION_FAILED only for a definite pre-send or provider refusal.
+    const verdict = classifyLikeExecution(result);
+    if (verdict === 'unconfirmed') {
+      return res.status(202).json({
+        success: false,
+        outcome: 'unconfirmed',
+        code: LIKE_UNCONFIRMED_CODE,
+        error: LIKE_UNCONFIRMED_MESSAGE,
+        retryable: false,
+        status: result?.status ?? null,
+      });
+    }
+    if (verdict === 'failed') {
       return res.status(502).json({
-        error: typeof result.error === 'string' ? result.error : (result.error as any)?.code ?? 'Execution failed',
+        error: executionErrorText(result),
         code: 'PLATFORM_EXECUTION_FAILED',
+        outcome: 'failed',
         status: result.status,
         response: result.response,
       });

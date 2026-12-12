@@ -33,10 +33,59 @@ import { publishToStarMaker } from './starmakerAdapter';
 import { publishToSuno } from './sunoAdapter';
 import { publishToPinterest } from './pinterestAdapter';
 import { validatePlatformContentCompatibility } from '../services/platformContentValidator';
+import { getPlatformCapability } from '../../lib/shared/social/platformCapabilities';
 import { logger } from '../services/logger';
 import { CAPABILITY_LOG_EVENTS, type CapabilityLogPayload } from '../../lib/shared/social/capabilityEvents';
 import type { PublishResult } from './platformAdapterTypes';
 export type { PublishResult } from './platformAdapterTypes';
+import { PlatformOAuthConfigUnreadableError } from '../services/platformOauthConfigService';
+
+/** The account's refresh state is unknown (not a rejection): publish defers, never parks (G pass a round 2 NB-3). */
+class PublishTemporarilyUnavailableError extends Error {
+  constructor(platform: string) {
+    super(`${platform} credentials temporarily unavailable`);
+    this.name = 'PublishTemporarilyUnavailableError';
+  }
+}
+
+const GENERIC_POST_TYPES = new Set(['post', 'feed_post']);
+const VIDEO_URL = /\.(mp4|mov|avi|webm)(\?|#|$)/i;
+
+/** Formats no adapter can publish natively (G-04). */
+const UNPUBLISHABLE_FORMATS: Record<string, string> = {
+  story: 'Stories cannot be published automatically yet; it would have gone out as a permanent post. Change the format to an image, video or text post.',
+  poll: 'Polls cannot be published automatically yet; it would have gone out as plain text without its options. Change the format to a text post.',
+};
+
+export function unpublishableFormatRefusal(contentType: unknown): PublishResult | null {
+  const t = String(contentType ?? '').trim().toLowerCase();
+  const message = UNPUBLISHABLE_FORMATS[t];
+  if (!message) return null;
+  return {
+    success: false,
+    error: { code: 'FORMAT_NOT_PUBLISHABLE', message, retryable: false, delivery: 'not_sent' },
+  };
+}
+
+/**
+ * PUB-RDY-1 (2026-12-08): BOLT / structured plans store an Instagram image post as
+ * content_type 'feed_post' (or 'post'), which maps to the 'text' capability, and
+ * Instagram cannot publish text, so every such post was refused before sending.
+ * ONLY when the platform does not support text-only posts, the type is a generic
+ * post, and there is exactly ONE media file, the capability is taken from that file
+ * (video by extension, otherwise image). Every row that passed before is unchanged;
+ * only rows that were refused for this reason can now pass.
+ */
+export function publishContentTypeFor(platform: unknown, contentType: unknown, mediaUrls: unknown): string | null | undefined {
+  const raw = contentType as string | null | undefined;
+  const t = String(contentType ?? '').trim().toLowerCase();
+  if (!GENERIC_POST_TYPES.has(t)) return raw;
+  const media = Array.isArray(mediaUrls) ? mediaUrls.filter((u) => typeof u === 'string' && u.trim() !== '') : [];
+  if (media.length !== 1) return raw;
+  const cfg = getPlatformCapability(String(platform ?? ''));
+  if (!cfg || cfg.supportedContent.includes('text')) return raw;
+  return VIDEO_URL.test(media[0] as string) ? 'video' : 'image';
+}
 
 /**
  * Publish a scheduled post to its platform
@@ -84,9 +133,15 @@ export async function publishToPlatform(
     // is the lowest-shared layer — every publish path (queue worker,
     // publishNow, API, scheduled jobs) routes through publishToPlatform, so
     // wiring the check here guarantees no caller can bypass it.
+    // G-04 (2026-12-08): no adapter publishes a STORY or a POLL. The capability map
+    // turned a story into a permanent feed post / Reel and a poll into a plain text
+    // post (its options dropped), silently. Refused explicitly, before anything is sent.
+    const formatRefusal = unpublishableFormatRefusal(scheduledPost.content_type);
+    if (formatRefusal) return formatRefusal;
+
     const compatibility = validatePlatformContentCompatibility({
       platform: scheduledPost.platform,
-      contentSignals: { contentType: scheduledPost.content_type },
+      contentSignals: { contentType: publishContentTypeFor(scheduledPost.platform, scheduledPost.content_type, scheduledPost.media_urls) },
       payload: {
         hasText: !!(scheduledPost.content && scheduledPost.content.trim().length > 0),
         mediaUrls: scheduledPost.media_urls ?? [],
@@ -158,6 +213,11 @@ export async function publishToPlatform(
         token_expires_at: token.expires_at ?? null,
       });
 
+      // G pass (a) round 2 NB-3: a refresh_failed that proves nothing about the credential (in-lock re-read failed,
+      // rotated-token storage unverified) is NOT parked: the post fails as temporarily unavailable and retries.
+      if (refreshResult.status === 'refresh_failed' && refreshResult.parkable === false) {
+        throw new PublishTemporarilyUnavailableError(socialAccount.platform);
+      }
       if (refreshResult.status === 'requires_reconnect' || refreshResult.status === 'refresh_failed') {
         // The credential is proven unrecoverable: refresh was attempted and the
         // provider refused. Park the connection so the rest of the product stops
@@ -251,11 +311,40 @@ export async function publishToPlatform(
         result = await publishToPinterest(scheduledPost, socialAccount, token);
         break;
       default:
-        throw new Error(`Unsupported platform: ${platform}`);
+        // G-08 (2026-12-08): no adapter exists for this platform (e.g. reddit, threads), so
+        // NOTHING was sent. Throwing here after `dispatched = true` reported it as an
+        // ambiguous outcome and parked the post as "outcome uncertain". It is a definite,
+        // non-retryable refusal with not_sent evidence.
+        dispatched = false;
+        return {
+          success: false,
+          error: {
+            code: 'PLATFORM_PUBLISH_UNSUPPORTED',
+            message: `Publishing to ${platform} is not supported.`,
+            retryable: false,
+            delivery: 'not_sent',
+          },
+        };
     }
 
     return result;
   } catch (error: any) {
+    // G pass (a) round 2 B-1: the app's OAuth config could not be read (or the refresh state is unknown). Nothing
+    // was sent and the account was NOT parked: an honest, retryable "temporarily unavailable", never "session expired".
+    // Round 3 N3: only while nothing was dispatched (these errors are raised before the adapter call; the guard makes
+    // that explicit so a later throw can never be mislabelled not_sent).
+    if (!dispatched && (error instanceof PlatformOAuthConfigUnreadableError || error instanceof PublishTemporarilyUnavailableError)) {
+      console.error('❌ Publish deferred: credentials temporarily unavailable', error.name);
+      return {
+        success: false,
+        error: {
+          code: 'CREDENTIALS_TEMPORARILY_UNAVAILABLE',
+          message: 'Publishing is temporarily unavailable: the connection could not be checked right now. Nothing was sent; it will be retried.',
+          retryable: true,
+          delivery: 'not_sent' as const,
+        },
+      };
+    }
     console.error(`❌ Publish error:`, error.message);
     return {
       success: false,

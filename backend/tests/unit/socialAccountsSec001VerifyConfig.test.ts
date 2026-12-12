@@ -42,6 +42,8 @@ const COMPANY_B = 'company-b';
 const ACCOUNTS = [
   { id: 'acct-a', company_id: COMPANY_A, platform: 'linkedin', account_name: 'Company A Page', username: 'a', is_active: true, platform_user_id: 'li-a', updated_at: '2026-01-01T00:00:00Z' },
   { id: 'acct-b', company_id: COMPANY_B, platform: 'linkedin', account_name: 'Company B Page', username: 'b', is_active: true, platform_user_id: 'li-b', updated_at: '2026-08-01T00:00:00Z' },
+  // G (a) round 3 N4: an X account for Company A (only X queries select it).
+  { id: 'acct-a-x', company_id: COMPANY_A, platform: 'x', account_name: 'Company A X', username: 'ax', is_active: true, platform_user_id: '1001', updated_at: '2026-01-01T00:00:00Z' },
 ];
 const MEMBERSHIP: Record<string, string[]> = {
   [MEMBER_A]: [COMPANY_A],
@@ -108,6 +110,8 @@ jest.mock('../../db/supabaseClient', () => ({
       b.limit = () => b;
       const resolve = () => {
         if (table !== 'social_accounts') return { data: null, error: null };
+        // round 5 item 7: the X refresh telemetry read (by id) carries a reason, as production rows do.
+        if (f.id && !f.company_id) return { data: { last_refresh_error: 'invalid_grant: token revoked' }, error: null, status: 200 };
         if (f.company_id) {
           accountQueries.push({ companyIds: f.company_id });
           const ids = f.company_id as string[];
@@ -301,6 +305,78 @@ describe('I — input handling', () => {
     expect(res.statusCode).toBe(200);
     expect(res.body?.account_name).toBeNull();
     expect(tokenReads).toEqual([]);
+    expect(providerCalls).toEqual([]);
+  });
+});
+
+/* ── G pass (a) round 2 NB-2 ─────────────────────────────────────────── */
+
+describe('NB-2: an unreadable OAuth config is "could not be read", never "not configured"', () => {
+  it('CRITICAL: resolver throws -> credentials_unreadable:true with a "could not be read" detail', async () => {
+    const { getOAuthCredentialsForPlatform } = require('../../auth/oauthCredentialResolver');
+    (getOAuthCredentialsForPlatform as jest.Mock).mockImplementationOnce(async () => { throw new Error('platform_oauth_configs read failed'); });
+    const res = await verify(MEMBER_B, 'tiktok'); // no account for B on tiktok: the no-account branch
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toMatchObject({ credentials_ok: false, credentials_unreadable: true });
+    expect(String(res.body.token_detail)).toMatch(/could not be read/);
+  });
+  it('CONTROL: a readable config is not flagged unreadable', async () => {
+    const res = await verify(MEMBER_A, 'linkedin');
+    expect(res.body).toMatchObject({ credentials_ok: true, credentials_unreadable: false });
+  });
+});
+
+describe('G (a) round 3 N4: "could not be read" on every branch; an X refresh throw is answered, not thrown', () => {
+  it('CRITICAL: an account exists and the resolver throws -> credentials_detail "could not be read" (not only on the no-account branch)', async () => {
+    const { getOAuthCredentialsForPlatform } = require('../../auth/oauthCredentialResolver');
+    (getOAuthCredentialsForPlatform as jest.Mock).mockImplementationOnce(async () => { throw new Error('platform_oauth_configs read failed'); });
+    const res = await verify(MEMBER_A, 'linkedin'); // acct-a exists
+    expect(res.body).toMatchObject({ credentials_ok: false, credentials_unreadable: true });
+    expect(String(res.body.credentials_detail)).toMatch(/could not be read/);
+  });
+  it('CRITICAL: X near-expiry refresh THROWS -> 200, token_ok null, "could not be checked", no live provider call', async () => {
+    const { refreshTwitterTokenIfNeeded } = require('../../auth/tokenRefresh');
+    (refreshTwitterTokenIfNeeded as jest.Mock).mockImplementationOnce(async () => { throw new Error('platform_oauth_configs read failed'); });
+    const res = await verify(MEMBER_A, 'x');
+    expect(res.statusCode).toBe(200);
+    expect(res.body.token_ok).toBeNull();
+    expect(String(res.body.token_detail)).toMatch(/could not be checked/);
+    expect(providerCalls).toEqual([]);
+  });
+});
+
+describe('G (a) round 4 NB-a / NB-b: an unknown refresh state never runs the live test; the cause is named', () => {
+  it('CRITICAL NB-a: a NON-throwing parkable:false refresh -> token_ok null "could not be confirmed", NO live test', async () => {
+    const { refreshTwitterTokenIfNeeded } = require('../../auth/tokenRefresh');
+    (refreshTwitterTokenIfNeeded as jest.Mock).mockImplementationOnce(async () => ({ status: 'refresh_failed', parkable: false }));
+    const res = await verify(MEMBER_A, 'x');
+    expect(res.body.token_ok).toBeNull();
+    expect(String(res.body.token_detail)).toMatch(/could not be confirmed/);
+    expect(providerCalls).toEqual([]);
+  });
+  it('NB-b: a refresh throw that is NOT the config names the refresh, not "OAuth configuration"', async () => {
+    const { refreshTwitterTokenIfNeeded } = require('../../auth/tokenRefresh');
+    (refreshTwitterTokenIfNeeded as jest.Mock).mockImplementationOnce(async () => { throw new Error('lock timeout'); });
+    const res = await verify(MEMBER_A, 'x');
+    expect(String(res.body.token_detail)).toMatch(/refresh could not be completed/);
+    expect(String(res.body.token_detail)).not.toMatch(/OAuth configuration/);
+  });
+});
+
+describe('G (a) round 5 items 7 + 8 (pre-existing)', () => {
+  it('item 8: a token READ failure is "could not be read", not "No token stored"', async () => {
+    const { getToken } = require('../../auth/tokenStore');
+    (getToken as jest.Mock).mockImplementationOnce(async () => { throw new Error('read failed'); });
+    const res = await verify(MEMBER_A, 'linkedin');
+    expect(res.body.token_ok).toBeNull();
+    expect(String(res.body.token_detail)).toMatch(/could not be read/);
+  });
+  it('item 7: a reconnect-required X account (detail "Reconnect required: <reason>") never runs the live test', async () => {
+    const { refreshTwitterTokenIfNeeded } = require('../../auth/tokenRefresh');
+    (refreshTwitterTokenIfNeeded as jest.Mock).mockImplementationOnce(async () => ({ status: 'requires_reconnect' }));
+    const res = await verify(MEMBER_A, 'x');
+    expect(res.body.token_ok).toBe(false);
+    expect(String(res.body.token_detail)).toMatch(/^Reconnect required/);
     expect(providerCalls).toEqual([]);
   });
 });

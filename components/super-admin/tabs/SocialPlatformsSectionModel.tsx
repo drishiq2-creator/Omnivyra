@@ -53,11 +53,15 @@ export type AnalyticsProviderConfigSummary = {
 
 export type PlatformCheckResult = {
   credentials_ok: boolean;
+  /** G (a) round 3 N4: the OAuth config could not be read (not "missing"). */
+  credentials_unreadable?: boolean;
   credentials_source?: 'platform_config' | 'env' | null;
   token_ok: boolean | null;
   token_detail: string | null;
   checked_at: string;
   live_check_supported?: boolean;
+  /** verify-config returns the connected account's name when one exists (round 4 NB-b). */
+  account_name?: string | null;
 } | null;
 
 // Phase E — canonical operational health surface. Sourced from
@@ -190,6 +194,15 @@ export function getPlatformStatus(
     };
   }
 
+  if (!checkResult.credentials_ok && checkResult.credentials_unreadable) {
+    return {
+      tone: 'warning',
+      icon: AlertCircle,
+      label: 'Could not be read',
+      title: 'The OAuth configuration could not be read right now. Nothing is known to be wrong with it; try again.',
+    };
+  }
+
   if (!checkResult.credentials_ok) {
     return {
       tone: 'danger',
@@ -214,6 +227,17 @@ export function getPlatformStatus(
       icon: XCircle,
       label: 'Connection broken',
       title: checkResult.token_detail || 'The saved token failed live verification.',
+    };
+  }
+
+  // Round 4 NB-b (round 5 item 9: BEFORE the Env-only / Manual-verify labels, which would hide it): an account exists but its token could not be checked right now: not "awaiting account".
+  // Round 6 NB-4: a platform with NO automated live check keeps "Manual verify" (below).
+  if (checkResult.account_name && checkResult.live_check_supported !== false) {
+    return {
+      tone: 'warning',
+      icon: AlertCircle,
+      label: 'Could not be checked',
+      title: checkResult.token_detail || 'An account is connected, but its token could not be checked right now.',
     };
   }
 

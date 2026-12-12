@@ -21,6 +21,11 @@
 
 import { fetchJsonWithBearer } from './platformAdapters/baseAdapter';
 
+// G F4 (CT 12-12): the Graph version for the Meta (Facebook + Instagram via Facebook Login) calls below. It is not
+// imported from metaAuthService.META_GRAPH_VERSION, because that module loads the DB client and the token store;
+// instagramMetricsGraphFacebook.test.ts reads both files and fails if they diverge.
+export const META_GRAPH_BASE = 'https://graph.facebook.com/v22.0';
+
 // SH-9 / LI-7: a failed or empty provider read is NOT a measurement. Every ingester below lets a provider error
 // (fetchJsonWithBearer throws on any non-2xx) propagate, and throws when a 2xx carries no body or does not contain
 // the requested object. It used to `catch { return {}; }`, and the job then stored that as an all-zero row and
@@ -61,11 +66,13 @@ export interface RawPostMetrics {
   likes:            number;
   comments:         number;
   shares:           number;
-  views:            number;
+  /** null = not returned by the provider (not measured); never an invented 0 (G F3, CT 12-12) */
+  views:            number | null;
   saves:            number;
   reactions:        number;
   reach:            number;
-  impressions:      number;
+  /** null = not returned by the provider (not measured); e.g. Instagram has no media impressions metric any more */
+  impressions:      number | null;
   /** Extra platform-specific fields stored in raw_metrics JSONB */
   raw:              Record<string, unknown>;
 }
@@ -114,7 +121,9 @@ export async function ingestLinkedInPost(
   const likes     = data?.likesSummary?.totalLikes ?? 0;
   const comments  = data?.commentsSummary?.totalFirstLevelComments ?? 0;
   const shares    = data?.shareStatistics?.shareCount ?? 0;
-  return { likes, comments, shares, views: 0, raw: data ?? {} };
+  // G F3: socialActions carries no view count, so views is NOT returned (stored null = not measured). It used to be a
+  // hard-coded `views: 0`, an invented zero.
+  return { likes, comments, shares, raw: data ?? {} };
 }
 
 export async function ingestLinkedInGrowth(
@@ -139,20 +148,30 @@ export async function ingestInstagramPost(
   platformPostId: string,
   accessToken: string,
 ): Promise<Partial<RawPostMetrics>> {
-  const metrics = 'impressions,reach,likes_count,comments_count,saved,shares';
+  // 3E matrix (CT 12-12), Meta docs read 2026-12-12 (instagram-media/insights). A Facebook-Login token is served on
+  // graph.facebook.com (graph.instagram.com is the Instagram-Login host). The metrics are the ones valid for BOTH
+  // FEED and REELS: `impressions` is deprecated for media created after 2024-07-02, and `likes_count` /
+  // `comments_count` are not insight metrics. `period` is set to lifetime by Meta. The token travels ONLY as the
+  // bearer (fetchJsonWithBearer), never in the URL. Album media have no insights: Meta errors, and the job records
+  // a failed read (SH-9), never zeros.
+  const metrics = ['reach', 'likes', 'comments', 'saved', 'shares', 'total_interactions', 'views'];
   const data = await fetchBody(
     'instagram',
-    `https://graph.instagram.com/${platformPostId}/insights?metric=${metrics}&period=lifetime&access_token=${accessToken}`,
+    `${META_GRAPH_BASE}/${encodeURIComponent(platformPostId)}/insights?metric=${metrics.join(',')}`,
     accessToken,
   );
   const byName = (name: string) =>
     (data?.data ?? []).find((m: any) => m.name === name)?.values?.[0]?.value ?? 0;
-  requireAnyInsight('instagram', data, ['impressions', 'reach', 'likes_count', 'comments_count', 'saved', 'shares']);
+  requireAnyInsight('instagram', data, metrics);
+  // `views` (plays) goes to the VIEWS field, not impressions: Meta deprecated media impressions without a stated
+  // replacement, and dashboards total "Impressions" across platforms (SystemStateDashboardMain StatTile), so plays
+  // must not be shown as impressions. impressions is left unset (not measured, stored as null by the normaliser),
+  // never 0. (CT 12-12: impressions <- views was accepted only with a UI note; this avoids the relabel.)
   return {
-    impressions: byName('impressions'),
+    views:       byName('views'),
     reach:       byName('reach'),
-    likes:       byName('likes_count'),
-    comments:    byName('comments_count'),
+    likes:       byName('likes'),
+    comments:    byName('comments'),
     saves:       byName('saved'),
     shares:      byName('shares'),
     raw:         data ?? {},
@@ -166,14 +185,15 @@ export async function ingestInstagramGrowth(
 ): Promise<Partial<AccountGrowthMetrics>> {
   const data = await fetchBody(
     'instagram',
-    `https://graph.instagram.com/${igUserId}?fields=followers_count,following_count&access_token=${accessToken}`,
+    // IG User fields (Meta ig-user reference): followers_count, follows_count (not following_count); FB-Login host.
+    `${META_GRAPH_BASE}/${encodeURIComponent(igUserId)}?fields=followers_count,follows_count`,
     accessToken,
   );
   requireAnyMetric('instagram', [data?.followers_count]);
   const followers = data?.followers_count ?? 0;
   return {
     followers,
-    following:     data?.following_count ?? 0,
+    following:     data?.follows_count ?? 0,
     follower_gain: followers - previousFollowers,
     raw:           data ?? {},
   };
@@ -404,7 +424,7 @@ export async function ingestFacebookPost(
 ): Promise<Partial<RawPostMetrics>> {
   const data = await fetchBody(
     'facebook',
-    `https://graph.facebook.com/v22.0/${postId}/insights?metric=post_impressions,post_reach,post_reactions_by_type_total,post_clicks&period=lifetime&access_token=${accessToken}`,
+    `${META_GRAPH_BASE}/${postId}/insights?metric=post_impressions,post_reach,post_reactions_by_type_total,post_clicks&period=lifetime&access_token=${accessToken}`,
     accessToken,
   );
   const byName = (name: string) =>
@@ -425,7 +445,7 @@ export async function ingestFacebookGrowth(
 ): Promise<Partial<AccountGrowthMetrics>> {
   const data = await fetchBody(
     'facebook',
-    `https://graph.facebook.com/v22.0/${pageId}?fields=fan_count,followers_count&access_token=${accessToken}`,
+    `${META_GRAPH_BASE}/${pageId}?fields=fan_count,followers_count&access_token=${accessToken}`,
     accessToken,
   );
   requireAnyMetric('facebook', [data?.fan_count, data?.followers_count]);

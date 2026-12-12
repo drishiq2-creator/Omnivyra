@@ -55,6 +55,17 @@ import axios from 'axios';
 
 /** v2 media surface. All four operations hang off this fixed host + path. */
 const MEDIA_UPLOAD_URL = 'https://api.x.com/2/media/upload';
+const X_API_HOST = new URL(MEDIA_UPLOAD_URL).hostname;
+
+/**
+ * True when an axios error came from the X API (the upload / status endpoints), not from the host the media is
+ * DOWNLOADED from (G pass c round 2 NB-4: a 402 from a media CDN is not "X credits exhausted").
+ */
+export function isXApiResponseError(err: unknown): boolean {
+  const url = (err as { config?: { url?: unknown } } | null)?.config?.url;
+  if (typeof url !== 'string') return false;
+  try { return new URL(url).hostname === X_API_HOST; } catch { return false; }
+}
 
 const MAX_IMAGES = 4;
 /**
