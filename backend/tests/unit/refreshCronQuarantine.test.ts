@@ -37,8 +37,6 @@ const mockMarkNeedsReauth = jest.fn();
 
 let roleRows: Array<{ user_id: string }> = [{ user_id: 'u-1' }];
 let accountRows: Array<{ id: string; platform: string }> = [];
-// TH-01 B1: what the shared recorder left in refresh_status after the attempt (the sweep parks only on a terminal one)
-let recordedStatus: string | null = null;
 
 jest.mock('@/config', () => ({ config: {} }));
 jest.mock('axios', () => ({ post: jest.fn(), get: jest.fn() }));
@@ -74,7 +72,6 @@ jest.mock('../../db/writeOwner', () => ({
     const chain: any = {
       select: () => chain, in: () => chain, eq: () => chain, or: () => chain,
       lt: () => Promise.resolve({ data: accountRows }),
-      maybeSingle: async () => ({ data: { refresh_status: recordedStatus }, error: null }),
       update: () => ({ eq: () => Promise.resolve({ error: null }) }),
     };
     return chain;
@@ -91,13 +88,14 @@ beforeAll(async () => {
 beforeEach(() => {
   jest.clearAllMocks();
   roleRows = [{ user_id: 'u-1' }];
-  recordedStatus = null;
   mockGetToken.mockResolvedValue({ access_token: 'a', refresh_token: 'r' });
   // The generic path is only reached by non-X platforms.
   mockRefreshPlatformToken.mockResolvedValue({ access_token: 'new' });
 });
 
 const run = () => refreshExpiringSocialAccountsForCompany('co-1');
+// SOCIAL-3E C1: no spy or per-test implementation leaks into a later case.
+afterEach(() => jest.restoreAllMocks());
 
 describe('A — X: provider rejection is terminal', () => {
   beforeEach(() => { accountRows = [{ id: 'acct-x', platform: 'x' }]; });
@@ -162,26 +160,19 @@ describe('A — X: provider rejection is terminal', () => {
 });
 
 describe('B — non-X platforms use the same contract', () => {
-  it('CRITICAL: a refresh the recorder classified as TERMINAL (PROVIDER_REAUTH_REQUIRED) parks the account', async () => {
+  it('CRITICAL (TH-01 B1/F3, PL-273): a refresh that yields nothing is COUNTED and never parked by the sweep (the recorder owns parking)', async () => {
+    // A null also means a timeout / 5xx / unreadable answer, so parking on it disconnected healthy accounts. The shared
+    // recorder parks (is_active=false) in the same write as PROVIDER_REAUTH_REQUIRED when the outcome is terminal.
     accountRows = [{ id: 'acct-yt', platform: 'youtube' }];
-    recordedStatus = 'PROVIDER_REAUTH_REQUIRED';
     mockGetToken.mockResolvedValue({ access_token: 'a', refresh_token: 'r' });
-    const flows = await import('../../auth/tokenRefreshFlows');
-    jest.spyOn(flows, 'refreshPlatformToken' as never).mockResolvedValue(null as never);
+    // The null is made explicit HERE (SOCIAL-3E C1): the real dispatcher calls the youtube refresher, which answers null.
+    // (A spy on flows.refreshPlatformToken would not intercept: the sweep calls it through its in-module binding.)
+    const core = jest.requireMock('../../auth/tokenRefreshCore') as { refreshYouTubeToken: jest.Mock };
+    core.refreshYouTubeToken.mockResolvedValueOnce(null);
 
     const s = await refreshExpiringSocialAccountsForCompany('co-1');
 
-    expect(s.errors).toBeGreaterThanOrEqual(1);
-    expect(mockMarkNeedsReauth).toHaveBeenCalledWith('acct-yt', expect.stringContaining('youtube'));
-  });
-
-  it('CRITICAL (TH-01 B1 / PL-273): a null the recorder classified as RETRYABLE (timeout / 5xx) is counted, NEVER parked', async () => {
-    accountRows = [{ id: 'acct-yt', platform: 'youtube' }];
-    mockGetToken.mockResolvedValue({ access_token: 'a', refresh_token: 'r' });
-    recordedStatus = 'REFRESH_FAILED_RETRYABLE';
-
-    const s = await refreshExpiringSocialAccountsForCompany('co-1');
-
+    expect(core.refreshYouTubeToken).toHaveBeenCalledTimes(1);
     expect(s.errors).toBe(1);
     expect(mockMarkNeedsReauth).not.toHaveBeenCalled();
   });

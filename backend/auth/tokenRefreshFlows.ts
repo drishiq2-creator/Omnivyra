@@ -422,8 +422,8 @@ export async function refreshPlatformToken(
     // The refresher swallowed its own provider error and returned null, so the
     // terminal signal is not visible here. Transient is the SAFE reading: it
     // never parks a live account on one bad response, and bounded retries still
-    // park it at the ceiling if it never recovers.
-    await safeRecord(socialAccountId, 'failed', 'refresh_returned_no_token');
+    // park it at the ceiling if it never recovers (TH-01 F1: only inside REFRESH_BUFFER_MS of expiry).
+    await safeRecord(socialAccountId, failedClassFor(currentToken), 'refresh_returned_no_token');
     return null;
   } catch (err: unknown) {
     // G pass (a) round 2 B-1: the app's OWN OAuth config could not be read. That says nothing about this account's
@@ -435,14 +435,14 @@ export async function refreshPlatformToken(
     // machine is what classifies terminal from transient (invalid_grant ->
     // PROVIDER_REAUTH_REQUIRED, invalid_client -> fatal, everything else ->
     // bounded retry). Re-deriving that here would duplicate a proven decision
-    // and let the two copies drift.
+    // and let the two copies drift. TH-01 F4: a classified definite refusal -> requires_reconnect; F1: early -> failed_early.
     const raw = err instanceof Error ? err.message : String(err);
     // Providers sometimes echo the offending token back in the error body, and
     // this string is persisted. Scrub the values we know are secret first.
     const message = (typeof redactCredentials === 'function'
       ? redactCredentials(raw, [currentToken.access_token, currentToken.refresh_token])
       : raw).slice(0, 300);
-    await safeRecord(socialAccountId, 'failed', message);
+    await safeRecord(socialAccountId, (err as Error | null)?.name === 'RefreshReauthRequiredError' ? 'requires_reconnect' : failedClassFor(currentToken), message);
     return null;
   }
 }
@@ -625,11 +625,10 @@ export async function refreshExpiringSocialAccountsForCompany(
             // provider timeout, a 5xx and an unreadable answer as well as for a rejection. Parking on every null
             // (TH-01 B1 / PL-273) disconnected a healthy account on one timeout minutes before expiry; the next tick
             // never selected it again (is_active rows only), and an expired Threads token can never be refreshed.
-            // So: counted always, parked ONLY when the shared recorder has classified this outcome as terminal.
+            // TH-01 F3: the sweep only COUNTS. Parking belongs to the shared recorder, which sets is_active=false in the
+            // same write as PROVIDER_REAUTH_REQUIRED (requires_reconnect / invalid_grant / ceiling). Reading that status
+            // back here could see a STALE value (a lost recorder write, no refresher, a failed reset on reconnect).
             summary.errors++;
-            if (await refreshRejectedDefinitively(acc.id)) {
-              await markSocialAccountNeedsReauth(acc.id, `${acc.platform} refresh: the provider rejected the credential`);
-            }
           }
         }
       } catch (err: any) {
@@ -643,29 +642,15 @@ export async function refreshExpiringSocialAccountsForCompany(
 }
 
 /**
- * TH-01 B1 (PL-273): after a refresh that returned nothing, has the shared recorder classified the outcome as
- * TERMINAL? refresh_status = PROVIDER_REAUTH_REQUIRED is written only for requires_reconnect, an invalid_grant
- * rejection, or retries exhausted at the ceiling (recordRefreshOutcomeInner). A timeout, a 5xx below the ceiling and
- * an invalid_client (our app's configuration, not the account) are not terminal for the account.
- *
- * The recorder's state machine is reused, not re-derived here. A status that cannot be read is NOT a rejection:
- * false (the account is counted and retried next tick, never parked on an unknown).
- *
- * Known limit: a refresher that swallows the provider's rejection and returns null (e.g. YouTube's invalid_grant) is
- * recorded as transient, so that account parks at the retry ceiling (4 sweeps), not on the first tick; the recorder
- * itself parks it then (is_active=false).
+ * TH-01 F1 (CT 2026-12-12): the recorder class for a failed refresh. While the token is still more than REFRESH_BUFFER_MS
+ * from expiry (the Threads 7-day early-renewal window), a failure must NOT consume the retry ceiling: 'failed_early' is
+ * recorded like a timeout (REFRESH_FAILED_RETRYABLE, retry count untouched, the real error text kept). Otherwise four
+ * failures in 40 minutes parked a live token with days left. Inside the window, or with no readable expiry, the ceiling
+ * binds as before ('failed'). A definite refusal is classified separately (requires_reconnect), early or not.
  */
-async function refreshRejectedDefinitively(accountId: string): Promise<boolean> {
-  try {
-    const { data, error } = await ownedDbTable('social_accounts')
-      .select('refresh_status')
-      .eq('id', accountId)
-      .maybeSingle();
-    if (error) return false;
-    return (data as { refresh_status?: string | null } | null)?.refresh_status === 'PROVIDER_REAUTH_REQUIRED';
-  } catch {
-    return false;
-  }
+function failedClassFor(currentToken: TokenObject): 'failed' | 'failed_early' {
+  const expiresAt = Date.parse(String(currentToken?.expires_at ?? ''));
+  return Number.isFinite(expiresAt) && expiresAt > Date.now() + REFRESH_BUFFER_MS ? 'failed_early' : 'failed';
 }
 
 /** TH-01: a Threads token is renewed once fewer than this remain (CT GO 2026-12-12). */

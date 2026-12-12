@@ -215,7 +215,9 @@ export async function refreshTwitterTokenIfNeeded(
  * â€” the token is still valid, or the account has no refresh token to rotate.
  * It is NOT a failed refresh and must never park an account.
  */
-export type RefreshOutcomeStatus = 'success' | 'failed' | 'requires_reconnect' | 'skipped';
+// 'failed_early' (TH-01 F1): a failure while the token is still more than REFRESH_BUFFER_MS from expiry - recorded like a
+// timeout (retryable, never consumes the ceiling). Chosen by code (refreshPlatformToken), never by provider text.
+export type RefreshOutcomeStatus = 'success' | 'failed' | 'failed_early' | 'requires_reconnect' | 'skipped';
 
 /**
  * Strip credential material out of a provider error before it is persisted.
@@ -353,7 +355,7 @@ const unreadableRetryStreaks = new Map<string, number>();
 
 async function recordRefreshOutcomeInner(
   accountId: string,
-  status: 'success' | 'failed' | 'requires_reconnect',
+  status: 'success' | 'failed' | 'failed_early' | 'requires_reconnect',
   error: string | null,
 ): Promise<boolean> {
   // â”€â”€ Deterministic token-lifecycle state machine (PHASE EX3/EX5) â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€â”€
@@ -367,6 +369,7 @@ async function recordRefreshOutcomeInner(
   //   failed + invalid_grant        -> PROVIDER_REAUTH_REQUIRED  (fatal: reauth)
   //   failed + invalid_client       -> REFRESH_FAILED_FATAL      (fatal: config)
   //   failed + other (net/5xx/...)  -> REFRESH_FAILED_RETRYABLE  (++retry_count)
+  //   failed_early (TH-01 F1)       -> REFRESH_FAILED_RETRYABLE  (retry_count untouched, like a timeout)
   //   retryable & retry_count>=CEIL -> PROVIDER_REAUTH_REQUIRED  (bounded retries)
   //
   // connection_state (existing enum: CONNECTED|TOKEN_EXPIRED|PROVIDER_REAUTH_
@@ -400,13 +403,14 @@ async function recordRefreshOutcomeInner(
       refreshStatus = 'REFRESH_FAILED_FATAL';   // app credentials wrong â€” operator alert
       connectionState = 'TOKEN_EXPIRED';
       unreadableRetryStreaks.delete(accountId);
-    } else if (isRefreshTimeoutText(error)) {
+    } else if (isRefreshTimeoutText(error) || status === 'failed_early') {
       // D2 policy (virality-e9, option B): the provider did not answer in time. That
       // says nothing about the token, so it is a retryable failure that does NOT
       // consume the reauth ceiling: refresh_retry_count is left exactly as stored
       // (not written) and the unreadable-counter streak is untouched. A 5xx still
       // takes the transient branch below and still counts. Checked AFTER both fatal
       // classes, and only on the exact constant (classified structurally upstream).
+      // TH-01 F1: 'failed_early' (days still left on the token) takes this branch too, keeping its real error text.
       refreshStatus = 'REFRESH_FAILED_RETRYABLE';
       connectionState = 'TOKEN_EXPIRED';
       retryCountKnown = false;
@@ -699,6 +703,25 @@ async function doRefreshTwitterTokenInner(
  * in-lock re-read failed, or the rotated token's storage is unverified). The TokenObject-or-null API below cannot
  * carry `parkable`, and null reads as "rejected" (callers park): it throws this instead, and callers DEFER.
  */
+/**
+ * TH-01 F4: the provider DEFINITIVELY refused this token (it is invalid, revoked or expired) - no retry can succeed.
+ * Thrown by a refresher that can classify the refusal structurally; refreshPlatformToken records it as
+ * requires_reconnect, so the recorder writes PROVIDER_REAUTH_REQUIRED and parks the account in the same write.
+ * The message is already scrubbed of the token.
+ */
+export class RefreshReauthRequiredError extends Error {
+  readonly platform: string;
+
+  constructor(platform: string, message: string) {
+    super(message);
+    this.name = 'RefreshReauthRequiredError';
+    this.platform = platform;
+  }
+}
+
+/** Meta Graph error code 190: "Invalid OAuth 2.0 access token" (invalid, expired or revoked). Definite (TH-01 F4). */
+export const META_INVALID_TOKEN_CODE = 190;
+
 export class RefreshStateUnknownError extends Error {
   readonly code = 'REFRESH_STATE_UNKNOWN';
   constructor(readonly platform: string) {
@@ -895,7 +918,13 @@ export async function refreshThreadsToken(
   } catch (error: unknown) {
     noteRefreshFailure(socialAccountId, error); // D2: a timeout never counts toward the reauth ceiling
     if (isRefreshTimeoutError(error)) return null;
-    throw new Error(`Threads token refresh failed: ${JSON.stringify(describeProviderError(error, { secrets: [currentToken.access_token] }))}`);
+    // Only the scrubbed description (status, code, provider message) - never the axios config (url / params carry the token).
+    const detail = `Threads token refresh failed: ${JSON.stringify(describeProviderError(error, { secrets: [currentToken.access_token] }))}`;
+    // TH-01 F4: Meta answers an invalid / expired / revoked token with { error: { type: 'OAuthException', code: 190 } }.
+    // That is definite: no retry can renew it, so the recorder must see requires_reconnect, not a transient failure.
+    const metaCode = Number((error as { response?: { data?: { error?: { code?: unknown } } } } | null)?.response?.data?.error?.code);
+    if (metaCode === META_INVALID_TOKEN_CODE) throw new RefreshReauthRequiredError('threads', detail);
+    throw new Error(detail);
   }
   const accessToken = typeof data?.access_token === 'string' ? data.access_token : '';
   const expiresIn = Number(data?.expires_in);

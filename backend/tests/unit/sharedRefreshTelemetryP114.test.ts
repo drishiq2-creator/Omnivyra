@@ -48,6 +48,8 @@ jest.mock('../../auth/tokenRefreshCore', () => {
 import { refreshPlatformToken } from '../../auth/tokenRefreshFlows';
 
 const TOKEN = { access_token: 'ACCESS_SECRET', refresh_token: 'REFRESH_SECRET', expires_at: '2099-01-01T00:00:00.000Z' };
+// TH-01 F1 (CT 2026-12-12): the retry ceiling binds only inside REFRESH_BUFFER_MS of expiry; a token expiring in 5 minutes.
+const NEAR_EXPIRY = () => ({ ...TOKEN, expires_at: new Date(Date.now() + 5 * 60_000).toISOString() });
 const NO_REFRESH = { access_token: 'ACCESS_SECRET', expires_at: '2099-01-01T00:00:00.000Z' };
 const FRESH = { access_token: 'NEW_ACCESS_SECRET', refresh_token: 'NEW_REFRESH_SECRET', expires_at: '2099-06-01T00:00:00.000Z' };
 
@@ -105,10 +107,10 @@ describe('P114 — terminal vs transient stays intact', () => {
     expect(last().connection_state).toBe('PROVIDER_REAUTH_REQUIRED');
   });
 
-  test('a transient failure does NOT park — it retries under the ceiling', async () => {
+  test('a transient failure near expiry does NOT park — it retries under the ceiling', async () => {
     mockYouTube.mockRejectedValue(new Error('ETIMEDOUT socket hang up'));
 
-    await refreshPlatformToken('youtube', 'acct-yt', TOKEN as never);
+    await refreshPlatformToken('youtube', 'acct-yt', NEAR_EXPIRY() as never);
 
     expect(last().refresh_status).toBe('REFRESH_FAILED_RETRYABLE');
     expect(last().connection_state).not.toBe('PROVIDER_REAUTH_REQUIRED');
@@ -127,13 +129,24 @@ describe('P114 — terminal vs transient stays intact', () => {
     expect(last().connection_state).not.toBe('PROVIDER_REAUTH_REQUIRED');
   });
 
-  test('bounded retries still park an account that never recovers', async () => {
+  test('bounded retries still park an account that never recovers (near expiry)', async () => {
     priorRetryCount = 3; // ceiling is 4
     mockYouTube.mockResolvedValue(null);
 
-    await refreshPlatformToken('youtube', 'acct-yt', TOKEN as never);
+    await refreshPlatformToken('youtube', 'acct-yt', NEAR_EXPIRY() as never);
 
     expect(last().refresh_status).toBe('PROVIDER_REAUTH_REQUIRED');
+  });
+
+  test('TH-01 F1: a failure while the token is far from expiry consumes NO retry (the ceiling cannot fire early)', async () => {
+    priorRetryCount = 3;
+    mockYouTube.mockRejectedValue(new Error('ETIMEDOUT socket hang up'));
+
+    await refreshPlatformToken('youtube', 'acct-yt', TOKEN as never);
+
+    expect(last().refresh_status).toBe('REFRESH_FAILED_RETRYABLE');
+    expect(last().refresh_retry_count).toBeUndefined(); // not written: the stored count stays as it is
+    expect(last().connection_state).not.toBe('PROVIDER_REAUTH_REQUIRED');
   });
 });
 
