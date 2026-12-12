@@ -1,6 +1,6 @@
 import { ownedDbTable } from '../db/writeOwner';
 import { integrationUseDecisionFor, socialProviderKey } from './tpig/integrationGate';
-import { resolvePublishingOrganization, PublishingOrgReadError } from './creator/publishingOrganizationResolver';
+import { resolvePublishingOrganization } from './creator/publishingOrganizationResolver';
 import { isYouTubeQuotaRefusal } from './youtube/youtubeQuotaLedger';
 /**
  * Engagement Ingestion Service
@@ -158,16 +158,23 @@ function fetchCommentsFromPlatform(
   throw new Error(`Unsupported platform for comment fetch: ${platform}`);
 }
 
-/**
- * A fetch that did not answer in time. AbortSignal.timeout rejects with a DOMException
- * named 'TimeoutError' (an explicit abort is 'AbortError').
- */
 /** PL-265: a YouTube read refused for want of a company (by name + code, so a second module copy still matches). */
 function isYouTubeMeterNoTenant(e: unknown): boolean {
   const x = e as { name?: unknown; code?: unknown } | null;
   return !!x && x.name === 'YouTubeMeterNoTenantError' && x.code === 'YT_METER_NO_TENANT';
 }
 
+/** PL-265 (3E N1): an unreadable company - by name + code like the other matchers, never `instanceof` (a suite whose
+ * resolver mock omits the class, or a second module copy, must still get 'tenant_unreadable', not a TypeError). */
+function isPublishingOrgReadError(e: unknown): boolean {
+  const x = e as { name?: unknown; code?: unknown } | null;
+  return !!x && x.name === 'PublishingOrgReadError' && x.code === 'PUBLISHING_ORG_READ_FAILED';
+}
+
+/**
+ * A fetch that did not answer in time. AbortSignal.timeout rejects with a DOMException
+ * named 'TimeoutError' (an explicit abort is 'AbortError').
+ */
 function isRequestTimeout(e: unknown): boolean {
   const name = String((e as { name?: unknown } | null)?.name ?? '');
   return name === 'TimeoutError' || name === 'AbortError';
@@ -911,7 +918,8 @@ export async function ingestComments(
   // TPIG (Phase B, WS-C) USE gate, UNCONDITIONAL for every caller (polling processor, scheduler batch, LinkedIn
   // workspace, /api/social/comments): the company is derived server-side from the post's OWN social account
   // (resolvePublishingOrganization - social_accounts.company_id), never from the caller. An unresolvable or unreadable
-  // company fails closed in 'enforce'. Mode 'off' (default) returns before the company is resolved - no extra read.
+  // company fails closed in 'enforce'. Mode 'off' (default) returns before the gate resolves the company (the gate adds
+  // no read; PL-265 below still resolves it once for a YOUTUBE post, for the quota meter).
   // A refusal skips this post with the reason in `error` (no token read, no provider call, nothing written).
   const tpigUse = await integrationUseDecisionFor({
     providerKey: socialProviderKey(post.platform),
@@ -929,8 +937,8 @@ export async function ingestComments(
     try {
       youtubeCompanyId = await resolvePublishingOrganization({ socialAccountId: post.social_account_id || null });
     } catch (e: unknown) {
-      if (!(e instanceof PublishingOrgReadError)) throw e;
-      return { success: false, ingested: 0, error: e.message, failure: 'tenant_unreadable' };
+      if (!isPublishingOrgReadError(e)) throw e;
+      return { success: false, ingested: 0, error: (e as Error).message, failure: 'tenant_unreadable' };
     }
   }
   let token = await getToken(post.social_account_id);

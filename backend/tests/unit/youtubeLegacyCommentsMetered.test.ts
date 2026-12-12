@@ -30,13 +30,16 @@ jest.mock('../../queue/bullmqClient', () => ({
 const mockGetScheduledPost = jest.fn();
 const mockGetToken = jest.fn(async (_id: string) => ({ access_token: 'tok', refresh_token: 'r', is_active: true }));
 const mockResolveOrg = jest.fn();
+const mockCategory = jest.fn((_p: string) => 'social');
+const mockRefresh = jest.fn();
+let mockFetchStatuses: number[] = [];
 jest.mock('@/config', () => ({ config: {}, getValidatedConfig: () => ({}) }));
 jest.mock('../../auth/tokenStore', () => ({
   getToken: (id: string) => mockGetToken(id),
   isTokenExpiringSoon: () => false,
   markSocialAccountNeedsReauth: jest.fn(),
 }));
-jest.mock('../../auth/tokenRefresh', () => ({ refreshPlatformToken: jest.fn() }));
+jest.mock('../../auth/tokenRefresh', () => ({ refreshPlatformToken: (...a: unknown[]) => mockRefresh(...a) }));
 jest.mock('../../db/queries', () => ({ getScheduledPost: (...a: any[]) => mockGetScheduledPost(...a) }));
 jest.mock('../../services/creator/publishingOrganizationResolver', () => {
   const actual = jest.requireActual('../../services/creator/publishingOrganizationResolver');
@@ -46,7 +49,7 @@ jest.mock('../../services/tpig/integrationGate', () => ({
   socialProviderKey: (p: string) => p,
   integrationUseDecisionFor: async () => ({ use: true }),   // TPIG mode off (prod): the gate never resolves a company
 }));
-jest.mock('../../services/platformRegistryService', () => ({ getPlatformCategory: () => 'social' }));
+jest.mock('../../services/platformRegistryService', () => ({ getPlatformCategory: (p: string) => mockCategory(p) }));
 jest.mock('../../services/engagementNormalizationService', () => ({ syncFromPostComments: jest.fn() }));
 jest.mock('../../db/campaignVersionStore', () => ({ getLatestCampaignVersionByCampaignId: jest.fn() }));
 jest.mock('../../db/supabaseClient', () => ({ supabase: {} }));
@@ -67,12 +70,12 @@ jest.mock('../../db/writeOwner', () => ({
   }),
 }));
 
-import { ingestComments } from '../../services/engagementIngestionService';
+import { ingestComments, ingestCommunityChannel } from '../../services/engagementIngestionService';
 import { youtubeAdapter } from '../../services/platformAdapters/youtubeAdapter';
 import { PublishingOrgReadError } from '../../services/creator/publishingOrganizationResolver';
 
 const realFetch = global.fetch;
-let fetchCalls: Array<{ url: string; order: number }> = [];
+let fetchCalls: Array<{ url: string; order: number; auth: string | null }> = [];
 const THREAD = {
   id: 'UgxThread1', snippet: { videoId: 'vid-1', totalReplyCount: 0, topLevelComment: { id: 'UgxThread1', snippet: {
     textDisplay: 'hello', authorDisplayName: 'Ann', authorChannelId: { value: 'UCann' }, likeCount: 1, publishedAt: '2026-12-10T10:00:00Z',
@@ -82,12 +85,16 @@ let warn: jest.SpyInstance;
 beforeEach(() => {
   mockEvals.length = 0; mockOrder = 0; fetchCalls = [];
   mockEvalImpl = () => Promise.resolve(1);
-  mockGetToken.mockClear(); mockResolveOrg.mockReset();
+  mockGetToken.mockClear(); mockResolveOrg.mockReset(); mockRefresh.mockReset(); mockFetchStatuses = [];
+  mockCategory.mockReset(); mockCategory.mockImplementation(() => 'social');
   mockResolveOrg.mockResolvedValue('co-1');
   mockGetScheduledPost.mockResolvedValue({ id: 'sp-1', platform: 'youtube', platform_post_id: 'vid-1', social_account_id: 'acct-1', campaign_id: null, user_id: null });
-  (global as any).fetch = jest.fn(async (url: string) => {
-    fetchCalls.push({ url: String(url), order: ++mockOrder });
-    return { ok: true, status: 200, headers: { get: () => null }, json: async () => ({ items: [THREAD] }), text: async () => JSON.stringify({ items: [THREAD] }) };
+  (global as any).fetch = jest.fn(async (url: string, init?: { headers?: Record<string, string> }) => {
+    fetchCalls.push({ url: String(url), order: ++mockOrder, auth: init?.headers?.Authorization ?? null });
+    const status = mockFetchStatuses.shift() ?? 200;
+    const body = status === 200 ? { items: [THREAD] }
+      : { error: { code: status, message: 'Request had invalid authentication credentials.', errors: [{ reason: 'authError', domain: 'global' }] } };
+    return { ok: status === 200, status, statusText: `S${status}`, headers: { get: () => null }, json: async () => body, text: async () => JSON.stringify(body) };
   });
   warn = jest.spyOn(console, 'warn').mockImplementation(() => undefined);
 });
@@ -151,11 +158,48 @@ describe('PL-265: the legacy YouTube comment read is metered under the post acco
     expect(fetchCalls).toHaveLength(0);
   });
 
+  it('3E N1: a read error from a SECOND module copy (name + code, not the same class) is still tenant_unreadable', async () => {
+    const copy = Object.assign(new Error('Publishing organization could not be resolved: social_accounts read failed'),
+      { name: 'PublishingOrgReadError', code: 'PUBLISHING_ORG_READ_FAILED' });
+    mockResolveOrg.mockRejectedValue(copy);
+    const r = await ingestComments('sp-1');
+    expect(r).toMatchObject({ success: false, ingested: 0, failure: 'tenant_unreadable' });
+    expect(mockGetToken).not.toHaveBeenCalled();
+    expect(fetchCalls).toHaveLength(0);
+  });
+
+  it('G C1: the auth retry (401 -> refresh -> retry) is metered too: TWO debits, both under the company, then success', async () => {
+    mockFetchStatuses = [401, 200];
+    mockRefresh.mockResolvedValue({ access_token: 'tok2', refresh_token: 'r2', is_active: true });
+    const r = await ingestComments('sp-1');
+    expect(r).toMatchObject({ success: true, ingested: 1 });
+    expect(mockRefresh).toHaveBeenCalledTimes(1);
+    expect(fetchCalls).toHaveLength(2);
+    expect(fetchCalls[1].auth).toBe('Bearer tok2');   // the retry really used the refreshed token
+    expect(mockEvals).toHaveLength(2);
+    expect(mockEvals.every((e) => e.keys.some((k) => k.endsWith(':co-1')))).toBe(true);
+    expect(mockEvals[1].order).toBeLessThan(fetchCalls[1].order);
+  });
+
   it('CONTROL: a non-YouTube post never resolves the company here (youtube only)', async () => {
     mockGetScheduledPost.mockResolvedValue({ id: 'sp-2', platform: 'linkedin', platform_post_id: 'urn:li:share:1', social_account_id: 'acct-2', campaign_id: null, user_id: null });
     await ingestComments('sp-2');
     expect(mockResolveOrg).not.toHaveBeenCalled();
     expect(mockEvals).toHaveLength(0);
+  });
+});
+
+describe('G m6: ingestCommunityChannel never reads YouTube unmetered', () => {
+  // The channel path takes a CALLER-supplied organizationId; it is deliberately NOT used as the meter company (that would
+  // let a caller choose who is charged). If YouTube were ever routed as 'community', the adapter refuses before any
+  // debit or request.
+  it('youtube routed as community: refused (YT_METER_NO_TENANT), no debit, no request', async () => {
+    mockCategory.mockImplementation(() => 'community');
+    const r = await ingestCommunityChannel('youtube', 'UCchan', 'tok', 'co-1');
+    expect(r).toMatchObject({ success: false, ingested: 0 });
+    expect(r.error).toContain('YT_METER_NO_TENANT');
+    expect(mockEvals).toHaveLength(0);
+    expect(fetchCalls).toHaveLength(0);
   });
 });
 
