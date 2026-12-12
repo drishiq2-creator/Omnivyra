@@ -161,3 +161,44 @@ describe('(c) an invited MEMBER\'s /bind (the redeem) is refused until the compa
     expect(agreement).not.toHaveBeenCalled();
   });
 });
+
+// -- G B-2 on P2-B3: the paths the first round left untested ----------------------------------------------------------
+describe('B-2: more of the agreement path at /bind and invitation create', () => {
+  it('admin /bind: a superseded acceptance -> 409 AGREEMENT_REQUIRED; nothing bound', async () => {
+    const c = bindCall('COMPANY_ADMIN', jest.fn(async () => SUPERSEDED));
+    await c.run();
+    expect([c.res._status, c.res._json]).toEqual([409, { error: 'AGREEMENT_REQUIRED' }]);
+    expect(c.bind).not.toHaveBeenCalled();
+  });
+  it.each([['COMPANY_ADMIN'], ['CONTENT_CREATOR']])('%s /bind: a decision that THROWS -> 503 AGREEMENT_UNREADABLE; nothing bound or redeemed', async (role) => {
+    const c = bindCall(role, jest.fn(async () => { throw new Error('down'); }));
+    await c.run();
+    expect([c.res._status, c.res._json]).toEqual([503, { error: 'AGREEMENT_UNREADABLE' }]);
+    expect(c.bind).not.toHaveBeenCalled();
+    expect(c.rpc).not.toHaveBeenCalled();
+  });
+  it.each([['COMPANY_ADMIN'], ['CONTENT_CREATOR']])('%s /bind asks the decision for the SESSION\'s company (a.ctx.organizationId) - once', async (role) => {
+    const agreement = jest.fn(async () => ACCEPTED);
+    const c = bindCall(role, agreement);
+    await c.run();
+    expect(agreement).toHaveBeenCalledTimes(1);
+    expect(agreement).toHaveBeenCalledWith(ORG);
+  });
+  it.each([
+    ['allowed:true with a non-cleared reason', { allowed: true, reason: 'tpig_agreement:current' }],
+    ['allowed:true with no reason', { allowed: true }],
+    ['a non-object answer', 'yes'],
+  ])('%s -> UNREADABLE everywhere: invitation 503, admin /bind 503, member /bind 503 (never a write)', async (_n, d) => {
+    const inv = inviteCall(jest.fn(async () => d));
+    await inv.run();
+    expect([inv.res.statusCode, inv.res.body]).toEqual([503, { error: 'AGREEMENT_UNREADABLE' }]);
+    expect(inv.rpc).not.toHaveBeenCalled();
+    for (const role of ['COMPANY_ADMIN', 'CONTENT_CREATOR']) {
+      const c = bindCall(role, jest.fn(async () => d));
+      await c.run();
+      expect([role, c.res._status, c.res._json]).toEqual([role, 503, { error: 'AGREEMENT_UNREADABLE' }]);
+      expect(c.bind).not.toHaveBeenCalled();
+      expect(c.rpc).not.toHaveBeenCalled();
+    }
+  });
+});

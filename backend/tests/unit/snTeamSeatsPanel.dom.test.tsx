@@ -100,7 +100,7 @@ describe('the Team seats panel', () => {
   // G F1 on §3: an attested seat that no longer COUNTS says so and offers Renew (never a plain "Attested")
   it.each([
     ['wording_changed', /Lapsed: the attestation wording changed - renew it/],
-    ['agreement_lapsed', /Lapsed: accept the current Sales Navigator agreement, then renew/],
+    ['agreement_lapsed', /Lapsed: attested under an earlier acceptance of the agreement - renew it/],   // A-1 (NAMED): listing() is accepted
     ['unreadable', /Attested - could not be checked/],
   ])('a verified seat with currency %s is shown as such, with a Renew control', async (currency, text) => {
     const l = listing();
@@ -109,6 +109,25 @@ describe('the Team seats panel', () => {
     render(<SalesNavTeamSeatsPanel companyId={COMPANY} />);
     expect(await screen.findByTestId(`team-seat-${K1}-state`)).toHaveTextContent(text);
     expect(screen.getByTestId(`team-seat-${K1}-attest`)).toHaveTextContent('Renew');
+  });
+  // G A-1 on §3: once the company has accepted the current agreement again, the seat only needs RENEWING - never
+  // "accept the current agreement" (it already is accepted)
+  it('A-1: agreement_lapsed while the company acceptance IS current -> "renew it" only, no "accept the agreement"', async () => {
+    const l = listing();
+    (l.members[0] as Record<string, unknown>).currency = 'agreement_lapsed';
+    serve(json(200, l));
+    render(<SalesNavTeamSeatsPanel companyId={COMPANY} />);
+    const state = await screen.findByTestId(`team-seat-${K1}-state`);
+    expect(state).toHaveTextContent('Lapsed: attested under an earlier acceptance of the agreement - renew it');
+    expect(state).not.toHaveTextContent(/accept the current/i);
+    expect(screen.getByTestId(`team-seat-${K1}-attest`)).toHaveTextContent('Renew');
+  });
+  it('A-1 CONTROL: agreement_lapsed while the company has NOT accepted -> accept first, then renew', async () => {
+    const l = listing({ agreement: { accepted: false, state: 'withdrawn', agreementVersion: null } });
+    (l.members[0] as Record<string, unknown>).currency = 'agreement_lapsed';
+    serve(json(200, l));
+    render(<SalesNavTeamSeatsPanel companyId={COMPANY} />);
+    expect(await screen.findByTestId(`team-seat-${K1}-state`)).toHaveTextContent('Lapsed: accept the current Sales Navigator agreement, then renew');
   });
   it('CONTROL: currency current -> "Attested"', async () => {
     const l = listing();

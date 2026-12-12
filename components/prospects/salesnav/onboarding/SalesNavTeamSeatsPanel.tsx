@@ -58,7 +58,14 @@ const CURRENCY_TEXT: Record<string, string> = {
   agreement_lapsed: 'Lapsed: accept the current Sales Navigator agreement, then renew',
   unreadable: 'Attested - could not be checked',
 };
-const stateText = (m: Member) => (m.state === 'verified' && m.currency && CURRENCY_TEXT[m.currency]) || STATE_TEXT[m.state];
+/**
+ * G A-1 on §3: agreement_lapsed = the attestation was made under an acceptance that is no longer the current one. Once the
+ * company HAS accepted the current agreement again, the only step left is to renew - never "accept the agreement".
+ */
+const LAPSED_UNDER_EARLIER_ACCEPTANCE = 'Lapsed: attested under an earlier acceptance of the agreement - renew it';
+const stateText = (m: Member, accepted: boolean) =>
+  (m.state === 'verified' && m.currency === 'agreement_lapsed' && accepted ? LAPSED_UNDER_EARLIER_ACCEPTANCE : null)
+  || (m.state === 'verified' && m.currency && CURRENCY_TEXT[m.currency]) || STATE_TEXT[m.state];
 /** G F6: today as a UTC calendar day (the server checks paidThrough in UTC). */
 const todayUtc = () => new Date().toISOString().slice(0, 10);
 const mechanismText = (m: string | null) =>
@@ -156,7 +163,7 @@ export default function SalesNavTeamSeatsPanel({ companyId }: { companyId: strin
               return (
                 <li key={m.accountKey} className="text-sm">
                   <span data-testid={`team-seat-${m.accountKey}-label`}>{m.label}</span>{' '}
-                  <span data-testid={`team-seat-${m.accountKey}-state`}>{stateText(m)}</span>{' · '}
+                  <span data-testid={`team-seat-${m.accountKey}-state`}>{stateText(m, data.agreement.accepted === true)}</span>{' · '}
                   <span data-testid={`team-seat-${m.accountKey}-mechanism`}>{mechanismText(m.mechanism)}</span>
                   {' · expires '}{day(m.expiresAt)}{m.evidenceRef ? ` · ref ${m.evidenceRef}` : ''}
                   {canAttest && (
