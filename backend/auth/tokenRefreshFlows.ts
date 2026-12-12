@@ -609,7 +609,7 @@ export async function refreshExpiringSocialAccountsForCompany(
             summary.skipped++;
           }
         } else {
-          if (!token.refresh_token && acc.platform !== 'threads') { // TH-01: a Threads token has none; it is refreshed itself
+          if (!token.refresh_token && String(acc.platform).toLowerCase() !== 'threads') { // TH-01: Threads has none; its token is refreshed itself
             // Nothing to attempt — this platform's credential is not refreshable
             // (LinkedIn/Facebook issue long-lived tokens and no refresh token).
             // Not an error, and NOT grounds to park: the access token may still
@@ -620,19 +620,16 @@ export async function refreshExpiringSocialAccountsForCompany(
           const refreshed = await refreshPlatformToken(acc.platform, acc.id, token);
           if (refreshed?.access_token) {
             summary.refreshed++;
-          } else if ('threadsEarlyRenewal' in acc) {
-            // TH-01: an EARLY Threads renewal (days still left on a live token) that produced nothing is counted and
-            // retried next tick, never parked; inside the 15-minute window the branch below applies as before.
-            summary.errors++;
           } else {
-            // A refresh token EXISTED and still produced nothing — the provider
-            // rejected it. Same terminal condition as the X branch above, so the
-            // same treatment, platform-agnostically.
+            // Nothing came back. That alone says nothing about the credential: refreshPlatformToken returns null for a
+            // provider timeout, a 5xx and an unreadable answer as well as for a rejection. Parking on every null
+            // (TH-01 B1 / PL-273) disconnected a healthy account on one timeout minutes before expiry; the next tick
+            // never selected it again (is_active rows only), and an expired Threads token can never be refreshed.
+            // So: counted always, parked ONLY when the shared recorder has classified this outcome as terminal.
             summary.errors++;
-            await markSocialAccountNeedsReauth(
-              acc.id,
-              `${acc.platform} refresh: rejected with a stored refresh credential`,
-            );
+            if (await refreshRejectedDefinitively(acc.id)) {
+              await markSocialAccountNeedsReauth(acc.id, `${acc.platform} refresh: the provider rejected the credential`);
+            }
           }
         }
       } catch (err: any) {
@@ -643,6 +640,32 @@ export async function refreshExpiringSocialAccountsForCompany(
   );
 
   return summary;
+}
+
+/**
+ * TH-01 B1 (PL-273): after a refresh that returned nothing, has the shared recorder classified the outcome as
+ * TERMINAL? refresh_status = PROVIDER_REAUTH_REQUIRED is written only for requires_reconnect, an invalid_grant
+ * rejection, or retries exhausted at the ceiling (recordRefreshOutcomeInner). A timeout, a 5xx below the ceiling and
+ * an invalid_client (our app's configuration, not the account) are not terminal for the account.
+ *
+ * The recorder's state machine is reused, not re-derived here. A status that cannot be read is NOT a rejection:
+ * false (the account is counted and retried next tick, never parked on an unknown).
+ *
+ * Known limit: a refresher that swallows the provider's rejection and returns null (e.g. YouTube's invalid_grant) is
+ * recorded as transient, so that account parks at the retry ceiling (4 sweeps), not on the first tick; the recorder
+ * itself parks it then (is_active=false).
+ */
+async function refreshRejectedDefinitively(accountId: string): Promise<boolean> {
+  try {
+    const { data, error } = await ownedDbTable('social_accounts')
+      .select('refresh_status')
+      .eq('id', accountId)
+      .maybeSingle();
+    if (error) return false;
+    return (data as { refresh_status?: string | null } | null)?.refresh_status === 'PROVIDER_REAUTH_REQUIRED';
+  } catch {
+    return false;
+  }
 }
 
 /** TH-01: a Threads token is renewed once fewer than this remain (CT GO 2026-12-12). */
@@ -671,7 +694,7 @@ async function threadsEarlyRenewalAccounts(
   userIds: string[],
   cutoffIso: string,
   summary: { errors: number },
-): Promise<Array<{ id: string; platform: string; threadsEarlyRenewal: true }>> {
+): Promise<Array<{ id: string; platform: string }>> {
   const now = Date.now();
   const cutoffMs = Date.parse(cutoffIso);
   let rows: Array<{ id: string; platform: string; token_expires_at?: string | null; last_successful_refresh_at?: string | null }>;
@@ -692,13 +715,13 @@ async function threadsEarlyRenewalAccounts(
   }
   return rows
     .filter((r) => {
-      if (r.platform !== 'threads') return false;
+      if (String(r.platform).toLowerCase() !== 'threads') return false;
       const expiresAt = Date.parse(String(r.token_expires_at ?? ''));
       if (!Number.isFinite(expiresAt) || expiresAt < cutoffMs) return false;
       const lastRenewed = Date.parse(String(r.last_successful_refresh_at ?? ''));
       return !(Number.isFinite(lastRenewed) && now - lastRenewed < THREADS_MIN_TOKEN_AGE_MS);
     })
-    .map((r) => ({ id: r.id, platform: r.platform, threadsEarlyRenewal: true as const }));
+    .map((r) => ({ id: r.id, platform: r.platform }));
 }
 
 /**

@@ -178,12 +178,13 @@ describe('control: every other platform keeps its 15-minute window, byte-unchang
     expect(s).toMatchObject({ checked: 0, refreshed: 0, errors: 0 });
   });
 
-  it('youtube inside 15 minutes is still renewed as before (and a failed renewal still parks it, as before)', async () => {
+  it('youtube inside 15 minutes is still renewed as before (and an empty answer is counted, parked only if terminal: B1)', async () => {
     rows = [{ id: 'yt-10m', platform: 'youtube', token_expires_at: inMs(10 * 60_000), refresh_token: 'R1' }];
     expect(await refreshExpiringSocialAccountsForCompany('co-1')).toMatchObject({ refreshed: 1 });
     jest.clearAllMocks();
     mockPost.mockResolvedValue({ data: {} });
-    await refreshExpiringSocialAccountsForCompany('co-1');
-    expect(mockMarkNeedsReauth).toHaveBeenCalledWith('yt-10m', expect.any(String));
+    // this fake records no refresh_status, so the outcome is not terminal: counted, not parked (park cases: th01SweepParksOnlyOnRejection)
+    expect(await refreshExpiringSocialAccountsForCompany('co-1')).toMatchObject({ refreshed: 0, errors: 1 });
+    expect(mockMarkNeedsReauth).not.toHaveBeenCalled();
   });
 });
