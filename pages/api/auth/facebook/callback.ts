@@ -14,6 +14,7 @@ import {
   type FacebookPageTargetResolution,
 } from '../../../../backend/services/metaDerivedAccountsService';
 import { persistGrantedScopes, normaliseScopes } from '../../../../backend/auth/oauthScopePersistence';
+import { fetchMetaGrantedScopes } from '../../../../backend/auth/metaGrantedScopes';
 import { logOAuthEvent, safeHost } from '../../../../backend/auth/oauthTelemetry';
 import { describeProviderError } from '../../../../backend/auth/safeErrorLog';
 import { assertTenantAccess } from '../../../../backend/security/TenantGuard';
@@ -371,17 +372,24 @@ async function handler(req: NextApiRequest, res: NextApiResponse) {
 
     await setToken(accountId, tokenObj);
 
-    // Phase 0 — persist actually-granted scopes. Meta returns `scope` as a
-    // comma-separated string on token-exchange responses.
-    const grantedFacebookScopes = normaliseScopes(
-      longLivedData.scope ?? tokenData.scope,
-      'comma',
-    );
-    await persistGrantedScopes({
-      socialAccountId: accountId,
-      platform: 'facebook',
-      grantedScopes: grantedFacebookScopes,
-    });
+    // Phase 0: persist the ACTUALLY-granted scopes. Meta's exchange responses carry no `scope` (3E matrix, CT
+    // 12-12), so the authoritative source is Graph GET /me/permissions (token in the Authorization header). A failed
+    // read writes NOTHING: the previous value stays, never a false empty "nothing granted". The exchange scope, if
+    // it is ever present, is the fallback. The connect never fails because of this read.
+    const permissionsRead = await fetchMetaGrantedScopes(accessToken);
+    const exchangeScopes = normaliseScopes(longLivedData.scope ?? tokenData.scope, 'comma');
+    const grantedFacebookScopes = permissionsRead.ok ? permissionsRead.scopes : exchangeScopes;
+    if (grantedFacebookScopes.length > 0) {
+      await persistGrantedScopes({
+        socialAccountId: accountId,
+        platform: 'facebook',
+        grantedScopes: grantedFacebookScopes,
+      });
+    } else {
+      console.warn('[facebook-callback] granted scopes not recorded: permissions read failed and the exchange carried none', {
+        reason: permissionsRead.ok ? 'empty' : permissionsRead.reason,
+      });
+    }
 
     let derivedThreadsCount = 0;
     try {
